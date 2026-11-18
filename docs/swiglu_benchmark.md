@@ -27,6 +27,9 @@ capacity factor 1.0, device scratch factor 1.0, no VMM, and BF16 WGRAD. The
 training call includes forward, DGRAD, WGRAD, planner rewind, and any dynamic
 weight preparation. It excludes optimizer, FSDP, and model/framework overhead.
 For lifecycle details, see [BF16 execution](bf16_execution.md).
+`--pipeline mega --format nvfp4 --weight-only` trains with W4A16 weights:
+the call fake-quantizes the BF16 weights to NVFP4 and back, as part of the
+timed call, and runs the BF16 kernels.
 MXFP8 defaults to `fast_math=False`; `--fast-math` explicitly selects the
 approximate independent sigmoid for staged or Mega comparisons. Use the same
 flag for all three activations and both source revisions. SiTU-GLU tanhs
@@ -58,9 +61,9 @@ Weights are prepared once, outside the timed calls: BF16 in the block-major
 layout (W13 interleaved when `should_fuse_bf16_swiglu` says it pays), and
 block-scaled weights by `prepare_block_scaled_weight(..., inference=True)`
 with W13 interleaved for Mega. `--format nvfp4` selects NVFP4, which is
-inference-only, and `--weight-only` its W4A16 Mega path, which runs plain
-SwiGLU only; `--activation all` keeps the activations the selected path
-supports.
+inference-only except with `--weight-only`, and `--weight-only` its W4A16
+Mega path, which runs plain SwiGLU only at inference; `--activation all`
+keeps the activations the selected path supports.
 
 ```bash
 for variant in "--pipeline bf16" "--pipeline mega" \
