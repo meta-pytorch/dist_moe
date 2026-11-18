@@ -12,8 +12,11 @@ import torch
 from benchmarks.swiglu import (
     ACTIVATIONS,
     GRADIENT_INPUTS,
+    FORMATS,
     make_config,
+    make_inputs,
     parse_args,
+    selected_activations,
     snapshot_gradients,
 )
 
@@ -77,3 +80,66 @@ class SwigluBenchmarkTest(unittest.TestCase):
                 config = make_config(args, activation)
                 self.assertEqual(config.block_scaled.pipeline, pipeline)
                 self.assertTrue(config.block_scaled.fast_math)
+
+    def test_rejects_unsupported_inference_options(self) -> None:
+        """Reject a format or option the selected path does not run."""
+        for argv in (
+            ["--format", "nvfp4"],
+            ["--pipeline", "mega", "--format", "nvfp4"],
+            ["--pipeline", "mega", "--weight-only", "--inference"],
+            [
+                "--pipeline",
+                "staged",
+                "--format",
+                "nvfp4",
+                "--weight-only",
+                "--inference",
+            ],
+            ["--pipeline", "mega", "--format", "nvfp4", "--inference", "--fast-math"],
+            ["--layers", "2"],
+            ["--inference", "--layers", "0"],
+            ["--inference", "--fake-ep-size", "2"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                parse_args(argv)
+
+    def test_inference_shares_shape_and_scratch_policy(self) -> None:
+        """Inference keeps the training shape and scratch, without saved slots."""
+        nvfp4 = ["--pipeline", "mega", "--format", "nvfp4", "--inference"]
+        cases = (
+            (["--inference"], None, ACTIVATIONS),
+            (["--pipeline", "mega", "--inference"], "mxfp8", ACTIVATIONS),
+            (nvfp4, "nvfp4", ("swiglu", "swiglu_clamped")),
+            ([*nvfp4, "--weight-only", "--layers", "8"], "nvfp4", ("swiglu",)),
+        )
+        for argv, block_format, activations in cases:
+            with self.subTest(argv=argv):
+                args = parse_args(argv)
+                self.assertEqual(args.format, block_format)
+                self.assertEqual(selected_activations(args), activations)
+                config = make_config(args, activations[0])
+                self.assertTrue(config.inference)
+                self.assertEqual(config.num_activation_slots, 0)
+                self.assertEqual(config.device_scratch_capacity_factor, 1.0)
+                self.assertIsNone(config.vmm)
+                if block_format is None:
+                    self.assertIsNone(config.block_scaled)
+                    continue
+                self.assertIs(config.block_scaled.format, FORMATS[block_format])
+                self.assertEqual(
+                    config.block_scaled.weight_only, "--weight-only" in argv
+                )
+
+    def test_routes_balance_over_the_group(self) -> None:
+        """Small decode calls keep every expert's route count equal."""
+        argv = ["--tokens", "8", "--experts", "128", "--top-k", "8"]
+        args = parse_args([*argv, "--hidden", "256", "--intermediate", "256"])
+        counts = torch.zeros(args.experts, dtype=torch.int64)
+        for rank in range(4):
+            ids_TK = make_inputs(args, rank, 4, torch.device("cpu"), False)[1]
+            for row in ids_TK:
+                self.assertEqual(len(set(row.tolist())), args.top_k)
+            counts += torch.bincount(ids_TK.flatten(), minlength=args.experts)
+        torch.testing.assert_close(counts, torch.full_like(counts, 2))
+        with self.assertRaisesRegex(ValueError, "divisible by expert count"):
+            make_inputs(args, 0, 1, torch.device("cpu"), False)

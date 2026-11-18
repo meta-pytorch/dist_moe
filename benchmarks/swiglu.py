@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Measure matched SwiGLU-family expert forward/backward calls.
+"""Measure matched SwiGLU-family expert training or inference calls.
 
 See docs/swiglu_benchmark.md for the measurement and ownership contracts.
 """
@@ -28,6 +28,10 @@ import torch.distributed as dist
 
 ACTIVATIONS = ("swiglu", "swiglu_clamped", "situ_glu")
 GRADIENT_INPUTS = ((0, "x_TD"), (2, "scores_TK"), (3, "w13_EFD"), (4, "w2_EDF"))
+FORMATS = {
+    "mxfp8": dist_moe.BlockScaledFormat.MXFP8_E4M3,
+    "nvfp4": dist_moe.BlockScaledFormat.NVFP4,
+}
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -49,7 +53,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--pipeline", choices=("bf16", "staged", "mega"), default="bf16"
     )
+    parser.add_argument("--format", choices=tuple(FORMATS))
+    parser.add_argument("--weight-only", action="store_true")
     parser.add_argument("--fast-math", action="store_true")
+    parser.add_argument("--inference", action="store_true")
+    parser.add_argument("--layers", type=int, default=1)
     parser.add_argument("--mode", choices=("eager", "graph"), default="graph")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--windows", type=int, default=5)
@@ -70,6 +78,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "warmup",
         "windows",
         "steps_per_window",
+        "layers",
     ):
         if getattr(args, field) <= 0:
             parser.error(f"--{field.replace('_', '-')} must be positive")
@@ -77,9 +86,44 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--profile-steps cannot be negative")
     if args.top_k > args.experts:
         parser.error("--top-k cannot exceed --experts")
-    if args.fast_math and args.pipeline == "bf16":
+    if args.pipeline == "bf16":
+        if args.format is not None:
+            parser.error("--format selects a block-scaled pipeline's format")
+    elif args.format is None:
+        args.format = "mxfp8"
+    if args.fast_math and args.format != "mxfp8":
         parser.error("--fast-math is an MXFP8-only option")
+    if args.format == "nvfp4" and not args.inference:
+        parser.error("NVFP4 runs with --inference only")
+    if args.weight_only and (args.format != "nvfp4" or args.pipeline != "mega"):
+        parser.error("--weight-only (W4A16) needs --pipeline mega --format nvfp4")
+    if args.layers > 1 and not args.inference:
+        parser.error("--layers above one needs --inference")
+    if args.inference and args.fake_ep_size is not None:
+        parser.error("--fake-ep-size validates training calls only")
     return args
+
+
+def selected_activations(args: argparse.Namespace) -> tuple[str, ...]:
+    """Resolve ``--activation`` to the activations the selected path supports.
+
+    Args:
+        args: Validated options.
+
+    Returns:
+        The requested activation, or for ``all`` every supported one:
+        block-scaled SiTU-GLU is MXFP8-only, and weight-only NVFP4 fuses
+        plain SwiGLU only.
+    """
+    if args.activation != "all":
+        return (args.activation,)
+    if args.weight_only:
+        return ("swiglu",)
+    if args.format == "nvfp4":
+        return tuple(
+            activation for activation in ACTIVATIONS if activation != "situ_glu"
+        )
+    return ACTIVATIONS
 
 
 def make_config(args: argparse.Namespace, activation: str) -> dist_moe.Config:
@@ -90,34 +134,45 @@ def make_config(args: argparse.Namespace, activation: str) -> dist_moe.Config:
         activation: Selected SwiGLU-family activation.
 
     Returns:
-        One-layer, one-slot training configuration without VMM.
+        One-layer, one-slot training configuration without VMM, or with
+        ``--inference`` an inference configuration with the same scratch
+        factor and no activation slots.
     """
+    block_scaled = None
+    if args.pipeline != "bf16":
+        block_scaled = dist_moe.BlockScaledConfig(
+            format=FORMATS[args.format],
+            pipeline=args.pipeline,
+            fast_math=args.fast_math,
+            weight_only=args.weight_only,
+        )
+    shape = {
+        "max_num_local_input_tokens": args.tokens,
+        "hidden_dim": args.hidden,
+        "intermediate_dim": args.intermediate,
+        "top_k": args.top_k,
+        "num_experts": args.experts,
+        "max_moe_layers_per_activation_slot": 1,
+        "device_scratch_capacity_factor": 1.0,
+        "block_scaled": block_scaled,
+        "activation": activation,
+    }
+    if args.inference:
+        return dist_moe.Config(**shape, num_activation_slots=0, inference=True)
     return dist_moe.Config(
-        max_num_local_input_tokens=args.tokens,
-        hidden_dim=args.hidden,
-        intermediate_dim=args.intermediate,
-        top_k=args.top_k,
-        num_experts=args.experts,
-        max_moe_layers_per_activation_slot=1,
+        **shape,
         num_activation_slots=1,
         activation_slot_capacity_factor=1.0,
-        device_scratch_capacity_factor=1.0,
-        block_scaled=(
-            None
-            if args.pipeline == "bf16"
-            else dist_moe.BlockScaledConfig(
-                format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
-                pipeline=args.pipeline,
-                fast_math=args.fast_math,
-            )
-        ),
-        activation=activation,
         wgrad_dtype=torch.bfloat16,
     )
 
 
 def make_inputs(
-    args: argparse.Namespace, rank: int, world_size: int, device: torch.device
+    args: argparse.Namespace,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    requires_grad: bool = True,
 ) -> tuple[torch.Tensor, ...]:
     """Create deterministic BF16 operands and globally balanced unique routes.
 
@@ -126,16 +181,21 @@ def make_inputs(
         rank: Logical expert-parallel rank.
         world_size: Real or fake expert-parallel group size.
         device: Local device; fake ranks may all use CUDA device zero metadata.
+        requires_grad: Whether input, score, and weight tensors require
+            gradients.
 
     Returns:
         BF16 ``x_TD``, integer IDs and FP32 scores ``[T,K]``, BF16
-        ``w13_EFD`` and ``w2_EDF``, and BF16 upstream ``grad_TD``. Input,
-        score, and weight tensors require gradients.
+        ``w13_EFD`` and ``w2_EDF``, and BF16 upstream ``grad_TD``.
     """
     if args.experts % world_size:
         raise ValueError("expert count must be divisible by EP size")
-    if args.tokens * args.top_k % args.experts:
-        raise ValueError("tokens * top_k must be divisible by expert count")
+    # Route r = (rank * T + t) * K + k goes to expert r % E, so every expert
+    # receives W * T * K / E routes when E divides W * T * K.
+    if world_size * args.tokens * args.top_k % args.experts:
+        raise ValueError(
+            "world size * tokens * top_k must be divisible by expert count"
+        )
     torch.manual_seed(42 + rank)
     x_TD = torch.randn(args.tokens, args.hidden, dtype=torch.bfloat16, device=device)
     ids_TK = (
@@ -162,8 +222,85 @@ def make_inputs(
     w13_EFD.mul_(args.hidden**-0.5)
     w2_EDF.mul_(args.intermediate**-0.5)
     for tensor in (x_TD, scores_TK, w13_EFD, w2_EDF):
-        tensor.requires_grad_()
+        tensor.requires_grad_(requires_grad)
     return x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, torch.randn_like(x_TD)
+
+
+def prepare_inference_layers(
+    args: argparse.Namespace, config: dist_moe.Config, inputs: tuple[torch.Tensor, ...]
+) -> tuple[list[tuple[Any, Any]], int]:
+    """Prepare every layer's weights once, outside the timed calls.
+
+    The first layer uses the weights of ``make_inputs``; later layers draw
+    their own from the same generator, so a step reads ``args.layers`` distinct
+    weight sets. BF16 uses the block-major layout, interleaving W13 when
+    ``should_fuse_bf16_swiglu`` says it pays; Mega interleaves W13 for its
+    fused SwiGLU.
+
+    Args:
+        args: Validated inference options.
+        config: Context configuration for the measured activation.
+        inputs: Operands from ``make_inputs``.
+
+    Returns:
+        Per-layer prepared ``(w13, w2)`` and the local bytes of one layer's
+        prepared weights.
+    """
+    w13_EFD, w2_EDF = inputs[3], inputs[4]
+    layers = []
+    for layer in range(args.layers):
+        if layer:
+            w13_EFD = torch.randn_like(w13_EFD).mul_(args.hidden**-0.5)
+            w2_EDF = torch.randn_like(w2_EDF).mul_(args.intermediate**-0.5)
+        if config.block_scaled is None:
+            fuse = dist_moe.should_fuse_bf16_swiglu(args.hidden, config.activation)
+            w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD, fuse_swiglu=fuse)
+            w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+            storage = (w13.block_major_data, w2.block_major_data)
+        else:
+            w13 = dist_moe.prepare_block_scaled_weight(
+                w13_EFD,
+                config.block_scaled,
+                inference=True,
+                fuse_swiglu=args.pipeline == "mega",
+            )
+            w2 = dist_moe.prepare_block_scaled_weight(
+                w2_EDF, config.block_scaled, inference=True
+            )
+            storage = (*w13.storage_tensors(), *w2.storage_tensors())
+        layers.append((w13, w2))
+    return layers, sum(tensor.nbytes for tensor in storage)
+
+
+def make_inference_step(
+    context: dist_moe.Context,
+    inputs: tuple[torch.Tensor, ...],
+    layers: Sequence[tuple[Any, Any]],
+) -> Callable[[], torch.Tensor]:
+    """Bind one forward call per prepared layer, all on the same tokens.
+
+    Args:
+        context: Caller-owned inference context, shared by the layers.
+        inputs: Operands from ``make_inputs``; only tokens, IDs and scores
+            are read.
+        layers: Prepared ``(w13, w2)`` per layer.
+
+    Returns:
+        Callable returning the last layer's output. Every layer reads the
+        same tokens, so only its weights differ from ``--layers 1``.
+    """
+    x_TD, ids_TK, scores_TK = inputs[:3]
+
+    def step() -> torch.Tensor:
+        """Execute every layer's inference call."""
+        with torch.no_grad():
+            for w13, w2 in layers:
+                output_TD = dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, w13, w2, context
+                )
+        return output_TD
+
+    return step
 
 
 def make_step(
@@ -358,7 +495,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         argv: Optional command-line arguments.
     """
     args = parse_args(argv)
-    activations = ACTIVATIONS if args.activation == "all" else (args.activation,)
+    activations = selected_activations(args)
+    variant = args.pipeline if args.format is None else f"{args.pipeline}-{args.format}"
+    if args.weight_only:
+        variant += "-weight-only"
+    if args.inference:
+        variant += "-inference"
     if args.fake_ep_size is not None:
         result = fake_preflight(args, activations)
     else:
@@ -374,6 +516,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "source_file": str(Path(dist_moe.__file__).resolve()),
                 "driver_file": str(Path(__file__).resolve()),
                 "pipeline": args.pipeline,
+                "format": args.format,
+                "weight_only": args.weight_only,
+                "inference": args.inference,
+                "layers": args.layers,
                 "fast_math": args.fast_math,
                 "mode": args.mode,
                 "world_size": world_size,
@@ -386,8 +532,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "windows": args.windows,
                 "steps_per_window": args.steps_per_window,
                 "profile_steps": args.profile_steps,
-                "weight_preparation": "dynamic, included in training call",
-                "wgrad_dtype": "bfloat16",
+                "weight_preparation": (
+                    "prepared once per layer, outside the timed calls"
+                    if args.inference
+                    else "dynamic, included in training call"
+                ),
+                "wgrad_dtype": None if args.inference else "bfloat16",
                 "routing": "balanced cyclic unique expert IDs, uniform scores",
                 "gpu": props.name,
                 "sm_count": props.multi_processor_count,
@@ -405,15 +555,26 @@ def main(argv: Sequence[str] | None = None) -> None:
                     group=dist.group.WORLD, config=config, device=device
                 )
                 try:
-                    inputs = make_inputs(args, rank, world_size, device)
-                    step = make_step(context, inputs)
+                    inputs = make_inputs(
+                        args, rank, world_size, device, requires_grad=not args.inference
+                    )
+                    layer_weight_bytes = None
+                    if args.inference:
+                        layers, layer_weight_bytes = prepare_inference_layers(
+                            args, config, inputs
+                        )
+                        step = make_inference_step(context, inputs, layers)
+                    else:
+                        step = make_step(context, inputs)
                     for _ in range(args.warmup):
                         step()
                     torch.cuda.synchronize()
                     graph = None
                     if args.mode == "graph":
                         reference_TD = step().detach().clone()
-                        reference_gradients = snapshot_gradients(inputs)
+                        reference_gradients = (
+                            [] if args.inference else snapshot_gradients(inputs)
+                        )
                         stream = torch.cuda.Stream()
                         stream.wait_stream(torch.cuda.current_stream())
                         with torch.cuda.stream(stream):
@@ -428,8 +589,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                         torch.testing.assert_close(
                             captured_TD, reference_TD, rtol=0, atol=0
                         )
+                        reference = None
                         for (index, name), reference in zip(
-                            GRADIENT_INPUTS, reference_gradients, strict=True
+                            GRADIENT_INPUTS[: len(reference_gradients)],
+                            reference_gradients,
+                            strict=True,
                         ):
                             gradient = inputs[index].grad
                             if gradient is None:
@@ -448,15 +612,22 @@ def main(argv: Sequence[str] | None = None) -> None:
                     allocated = torch.cuda.max_memory_allocated()
                     reserved = torch.cuda.max_memory_reserved()
                     kernel_times = profile_kernels(
-                        timed_step, args, f"{args.pipeline}-{activation}-{args.mode}"
+                        timed_step, args, f"{variant}-{activation}-{args.mode}"
                     )
                     result["measurements"].append(
                         {
                             "activation": activation,
                             **timing,
+                            "median_cuda_ms_per_layer": timing[
+                                "median_cuda_ms_per_step"
+                            ]
+                            / args.layers,
+                            # Per layer: a step runs args.layers layers.
                             "tokens_per_second_per_gpu": args.tokens
+                            * args.layers
                             * 1000
                             / timing["median_wall_ms_per_step"],
+                            "weight_bytes_per_layer_local": layer_weight_bytes,
                             "peak_pytorch_allocated_bytes_local": allocated,
                             "peak_pytorch_reserved_bytes_local": reserved,
                             "memory_plan": dataclasses.asdict(
@@ -466,6 +637,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         }
                     )
                     del timed_step, graph, step, inputs
+                    if args.inference:
+                        del layers
                 finally:
                     context.close()
         finally:
