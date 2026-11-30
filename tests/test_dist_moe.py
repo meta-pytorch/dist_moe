@@ -355,6 +355,32 @@ def _blockscaled_tolerance(
 class DistMoeConfigTest(unittest.TestCase):
     """CPU validation tests for the public configuration surface."""
 
+    def test_wgrad_overlap_rejects_unsupported_modes(self) -> None:
+        """Keep overlap limited to staged MXFP8 training, without silent skips."""
+        self.assertFalse(dist_moe.BlockScaledConfig().overlap_wgrad)
+        self.assertTrue(dist_moe.BlockScaledConfig(overlap_wgrad=True).overlap_wgrad)
+        for policy in (
+            {"pipeline": "mega"},
+            {"format": dist_moe.BlockScaledFormat.NVFP4},
+        ):
+            with (
+                self.subTest(policy=policy),
+                self.assertRaisesRegex(ValueError, "staged MXFP8"),
+            ):
+                dist_moe.BlockScaledConfig(overlap_wgrad=True, **policy)
+        with self.assertRaisesRegex(ValueError, "training context"):
+            dist_moe.Config(
+                max_num_local_input_tokens=8,
+                hidden_dim=256,
+                intermediate_dim=256,
+                top_k=1,
+                num_experts=2,
+                max_moe_layers_per_activation_slot=1,
+                num_activation_slots=0,
+                inference=True,
+                block_scaled=dist_moe.BlockScaledConfig(overlap_wgrad=True),
+            )
+
     def test_situ_glu_defaults_match_public_fields(self) -> None:
         """Gate and up defaults match the public SiTU-GLU configuration fields."""
         self.assertEqual(SITU_GLU_GATE_BETA_DEFAULT, 4.0)
@@ -1660,6 +1686,75 @@ class DistMoeBufferTest(unittest.TestCase):
 class DistMoeKernelTest(unittest.TestCase):
     """Numerical tests for CuTe grouped GEMM and distributed MoE."""
 
+    def _run_staged_overlap_case(
+        self, *, recompute: bool, accumulate: bool, overlap: bool
+    ) -> list[torch.Tensor]:
+        """Capture outputs and gradients from two contributions with one policy."""
+        context, case_a, case_b, w13, w2 = self._create_case(
+            num_tokens=256,
+            inference=False,
+            block_scaled=dist_moe.BlockScaledConfig(overlap_wgrad=overlap),
+        )
+        if recompute:
+            config = context.config
+            minimum = dist_moe.plan_memory(
+                config, ep_size=1
+            ).minimum_activation_slot_bytes
+            context.close()
+            context = dist_moe.create_context(
+                group=dist.group.WORLD,
+                config=dataclasses.replace(
+                    config,
+                    activation_slot_capacity_factor=None,
+                    activation_slot_bytes=minimum,
+                ),
+            )
+            self.addCleanup(context.close)
+        weights = (torch.nn.Parameter(w13), torch.nn.Parameter(w2))
+        for weight in weights:
+            weight.grad_dtype = torch.bfloat16
+        options = dist_moe.ExecutionOptions(inplace_wgrad_accum=accumulate)
+        outputs = []
+        for x, ids, scores in (case_a, case_b):
+            x = x.clone().requires_grad_()
+            scores = scores.clone().requires_grad_()
+            output = dist_moe.routed_experts(
+                x, ids, scores, *weights, context, options=options
+            )
+            output.float().square().mean().backward()
+            tensors = (output, x.grad, scores.grad, weights[0].grad, weights[1].grad)
+            for tensor in tensors:
+                self.assertIsNotNone(tensor)
+                assert tensor is not None
+                outputs.append(tensor.detach().clone())
+        return outputs
+
+    def test_staged_wgrad_overlap_matches_serial(self) -> None:
+        """Match all gradients exactly across saved/recomputed and BF16 accumulation paths."""
+        for recompute, accumulate in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            expected = self._run_staged_overlap_case(
+                recompute=recompute,
+                accumulate=accumulate,
+                overlap=False,
+            )
+            actual = self._run_staged_overlap_case(
+                recompute=recompute,
+                accumulate=accumulate,
+                overlap=True,
+            )
+            with self.subTest(recompute=recompute, accumulate=accumulate):
+                for actual_tensor, expected_tensor in zip(
+                    actual, expected, strict=True
+                ):
+                    torch.testing.assert_close(
+                        actual_tensor, expected_tensor, rtol=0, atol=0
+                    )
+
     def _run_fake_residual_chain(
         self,
         config: dist_moe.Config,
@@ -2862,6 +2957,20 @@ class DistMoeKernelTest(unittest.TestCase):
 
         policies = (
             ("bf16", None, False, None, "swiglu"),
+            (
+                "mxfp8_staged_overlap",
+                dist_moe.BlockScaledConfig(overlap_wgrad=True),
+                False,
+                None,
+                "swiglu",
+            ),
+            (
+                "mxfp8_staged_overlap_accumulate_bf16",
+                dist_moe.BlockScaledConfig(overlap_wgrad=True),
+                True,
+                torch.bfloat16,
+                "swiglu",
+            ),
             ("bf16_situ_glu", None, False, None, "situ_glu"),
             (
                 "mxfp8_staged",
@@ -4213,6 +4322,10 @@ class DistMoeKernelTest(unittest.TestCase):
                 dist_moe.BlockScaledConfig(
                     format=dist_moe.BlockScaledFormat.MXFP8_E4M3
                 ),
+                torch.ops.dist_moe.block_scaled_backward_accumulate_.default,
+            ),
+            (
+                dist_moe.BlockScaledConfig(overlap_wgrad=True),
                 torch.ops.dist_moe.block_scaled_backward_accumulate_.default,
             ),
         )
@@ -5805,6 +5918,17 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     "staged",
                     grad_dtype,
                 )
+
+    @with_comms
+    def test_prepared_staged_wgrad_overlap_accumulates_peer_gradients(self) -> None:
+        """Exercise overlapped prepared-weight BF16 accumulation over both real EP ranks."""
+        self._run_two_rank_numerics(
+            dist_moe.BlockScaledConfig(overlap_wgrad=True),
+            options=dist_moe.ExecutionOptions(inplace_wgrad_accum=True),
+            prepared_weights=True,
+            accumulate_execution=True,
+            parameter_grad_dtype=torch.bfloat16,
+        )
 
     @with_comms
     def test_prepared_mxfp8_mega_accumulates_parameter_grad(self) -> None:

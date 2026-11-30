@@ -265,12 +265,16 @@ class BlockScaledConfig:
             DGRAD/WGRAD pair; NVFP4 remains forward-only.
         kernel_config: Optional expert pipeline override; ``None`` selects the
             shape-aware defaults.
+        overlap_wgrad: Run staged MXFP8 WGRAD on a context-owned stream while
+            input-gradient work continues. Backward joins that stream before
+            returning gradients. Supported only for staged MXFP8 training.
     """
 
     format: BlockScaledFormat = BlockScaledFormat.MXFP8_E4M3
     fast_math: bool = False
     pipeline: Literal["staged", "mega"] = "staged"
     kernel_config: BlockScaledKernelConfig | None = None
+    overlap_wgrad: bool = False
 
     def __post_init__(self) -> None:
         """Validate the supported public precision surface.
@@ -288,6 +292,10 @@ class BlockScaledConfig:
             raise ValueError("fast_math is supported only by the MXFP8 fused path")
         if self.pipeline not in ("staged", "mega"):
             raise ValueError("block-scaled pipeline must be 'staged' or 'mega'")
+        if self.overlap_wgrad and (
+            self.format is not BlockScaledFormat.MXFP8_E4M3 or self.pipeline != "staged"
+        ):
+            raise ValueError("overlap_wgrad requires staged MXFP8 training")
         if self.kernel_config is not None:
             expected_k = 128
             if self.kernel_config.block_k != expected_k:
@@ -308,6 +316,8 @@ def _validate_block_scaled_config(config: Config) -> None:
     """
     policy = config.block_scaled
     assert policy is not None
+    if policy.overlap_wgrad and config.inference:
+        raise ValueError("overlap_wgrad requires a training context")
     _, _, vector_size = block_scaled_format_constants(
         _kernel_block_scaled_format(policy.format)
     )
@@ -1258,6 +1268,9 @@ class Context:
     _vmm_pool: Any | None = None
     _closed: bool = False
     _vmm_teardown_device: int | None = None
+    _wgrad_stream: torch.cuda.Stream | None = dataclasses.field(
+        default=None, repr=False
+    )
 
     def __init__(self) -> None:
         """Reject construction outside :func:`create_context`.
@@ -1291,6 +1304,13 @@ class Context:
         context._vmm_pool = vmm_pool
         context._closed = False
         context._vmm_teardown_device = None
+        context._wgrad_stream = None
+        if config.block_scaled is not None and config.block_scaled.overlap_wgrad:
+            if activation_buffer is None:
+                raise RuntimeError("WGRAD overlap requires an activation buffer")
+            context._wgrad_stream = torch.cuda.Stream(
+                device=activation_buffer.buffer.device
+            )
         return context
 
     @property

@@ -474,6 +474,34 @@ The staged kernel order is:
 5. `blockscaled_grouped_gemm_wgrad()` computes W13 WGRAD.
 6. `reduce_from_topk()` reduces peer-written route gradients to `grad_x`.
 
+### Overlap staged weight gradients
+
+Set `BlockScaledConfig(overlap_wgrad=True)` to enqueue WGRAD on a
+context-owned CUDA stream. The option is disabled by default and supports
+staged MXFP8 training only; Mega and inference reject it.
+
+W2 WGRAD waits for W2 DGRAD to produce its gradient operand, then runs while
+the input-gradient stream proceeds through SwiGLU and W13 DGRAD. W13 WGRAD
+waits for that producer and follows W2 WGRAD on the same weight-gradient
+stream. The input-gradient stream can perform the final dispatch barrier and
+`reduce_from_topk()` before joining weight-gradient work.
+
+The planner already keeps W2's H2 and gradient column bundles separate from
+W13's row scratch and column-gradient writes. No additional activation arena
+or operand copies are required. The context creates its stream outside graph
+capture; capture/replay records the producer waits and final join. Saved and
+recomputed activation bundles follow the same ownership contract.
+
+Backward waits for both WGRADs before applying weight-gradient postprocessing,
+clearing in-place parameter gradient references, and returning. Returned
+gradients are therefore ready on the caller's stream for autograd and gradient
+reduction. Calls sharing one context remain sequential; this option does not
+defer weight gradients into another layer or optimizer step.
+
+Concurrent kernels can contend for resources, so stream placement alone does
+not guarantee better throughput. Compare complete training steps and inspect
+actual compute/communication overlap and peak memory for the target shape.
+
 | Order | API or kernel | Reads | Writes | Residency and save policy | Synchronization |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | `get_backward_plan()` | saved forward offsets and planner state | saved-or-scratch offsets | device metadata; selects retained or recomputed state | launch ordered; no host read |

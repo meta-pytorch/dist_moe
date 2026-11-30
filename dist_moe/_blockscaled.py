@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Callable, Literal, TYPE_CHECKING
@@ -561,6 +562,7 @@ class _BlockscaledConfig:
     interleaved_fc13: bool = False
     routing_capacity: int | None = None
     static_inference_storage: bool = False
+    wgrad_stream: torch.cuda.Stream | None = None
 
     @property
     def policy(self) -> _FusedBlockscaledFormatPolicy:
@@ -707,6 +709,25 @@ def _async_blockscaled_col_quant_placeholder(
         scale_dtype,
     )
     return q_storage.t(), scale.view(-1)
+
+
+@contextmanager
+def _wgrad_stream_scope(stream: torch.cuda.Stream | None) -> Iterator[None]:
+    """Queue WGRAD after its current-stream producers without joining it.
+
+    Args:
+        stream: Context-owned WGRAD stream, or ``None`` for serial execution.
+
+    Yields:
+        Control with the selected stream current. The caller must join before
+        consuming gradients or reusing the layer's activation-buffer offsets.
+    """
+    if stream is None:
+        yield
+        return
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        yield
 
 
 def _async_blockscaled_wgrad(
@@ -2401,24 +2422,26 @@ class _BlockScaledAutograd(torch.autograd.Function):
 
             if not blockscaled_cfg.mega:
                 assert backward_plan.blockscaled is not None
-                grad_w2_EDF = _async_blockscaled_wgrad(
-                    activation_offsets=backward_plan.blockscaled.fc2_wgrad_offsets,
-                    dy_dim=model_config.hidden_dim,
-                    x_dim=model_config.intermediate_dim,
-                    rows=model_config.max_recv_tokens,
-                    split_sizes=num_tokens_per_local_expert_E,
-                    activation_buffer=activation_buffer.buffer,
-                    cfg=blockscaled_cfg,
-                    config=config,
-                    dw=w2_wgrad_out,
-                    output_accum=w2_output_accum,
-                    out_dtype=ctx.wgrad_output_dtype,
-                )
+                with _wgrad_stream_scope(blockscaled_cfg.wgrad_stream):
+                    grad_w2_EDF = _async_blockscaled_wgrad(
+                        activation_offsets=backward_plan.blockscaled.fc2_wgrad_offsets,
+                        dy_dim=model_config.hidden_dim,
+                        x_dim=model_config.intermediate_dim,
+                        rows=model_config.max_recv_tokens,
+                        split_sizes=num_tokens_per_local_expert_E,
+                        activation_buffer=activation_buffer.buffer,
+                        cfg=blockscaled_cfg,
+                        config=config,
+                        dw=w2_wgrad_out,
+                        output_accum=w2_output_accum,
+                        out_dtype=ctx.wgrad_output_dtype,
+                    )
             else:
                 assert grad_w2_EDF is not None
-            grad_w2_EDF = _postprocess_wgrad(
-                ctx.wgrad_postprocess_fn, "w2", grad_w2_EDF
-            )
+            if blockscaled_cfg.wgrad_stream is None:
+                grad_w2_EDF = _postprocess_wgrad(
+                    ctx.wgrad_postprocess_fn, "w2", grad_w2_EDF
+                )
 
             w13_wgrad_out = (
                 None if wgrad_destinations is None else wgrad_destinations[0].output
@@ -2529,28 +2552,26 @@ class _BlockScaledAutograd(torch.autograd.Function):
 
             if not blockscaled_cfg.mega:
                 assert backward_plan.blockscaled is not None
-                grad_w13_EFD = _async_blockscaled_wgrad(
-                    activation_offsets=backward_plan.blockscaled.fc13_wgrad_offsets,
-                    dy_dim=2 * model_config.intermediate_dim,
-                    x_dim=model_config.hidden_dim,
-                    rows=model_config.max_recv_tokens,
-                    split_sizes=num_tokens_per_local_expert_E,
-                    activation_buffer=activation_buffer.buffer,
-                    cfg=blockscaled_cfg,
-                    config=config,
-                    dw=w13_wgrad_out,
-                    output_accum=w13_output_accum,
-                    out_dtype=ctx.wgrad_output_dtype,
-                )
+                with _wgrad_stream_scope(blockscaled_cfg.wgrad_stream):
+                    grad_w13_EFD = _async_blockscaled_wgrad(
+                        activation_offsets=backward_plan.blockscaled.fc13_wgrad_offsets,
+                        dy_dim=2 * model_config.intermediate_dim,
+                        x_dim=model_config.hidden_dim,
+                        rows=model_config.max_recv_tokens,
+                        split_sizes=num_tokens_per_local_expert_E,
+                        activation_buffer=activation_buffer.buffer,
+                        cfg=blockscaled_cfg,
+                        config=config,
+                        dw=w13_wgrad_out,
+                        output_accum=w13_output_accum,
+                        out_dtype=ctx.wgrad_output_dtype,
+                    )
             else:
                 assert grad_w13_EFD is not None
-            grad_w13_EFD = _postprocess_wgrad(
-                ctx.wgrad_postprocess_fn, "w13", grad_w13_EFD
-            )
-            if clear_parameter_grads_before_return and wgrad_destinations is not None:
-                for destination in wgrad_destinations:
-                    if destination.parameter is not None:
-                        destination.parameter.grad = None
+            if blockscaled_cfg.wgrad_stream is None:
+                grad_w13_EFD = _postprocess_wgrad(
+                    ctx.wgrad_postprocess_fn, "w13", grad_w13_EFD
+                )
 
         with record_function("moe_backward_preprocess"):
             # Barrier before consuming dgrad_combine output
@@ -2561,6 +2582,26 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 expert_ids=topk_expert_ids_TK,
             )
             del grad_x_gathered
+
+        if blockscaled_cfg.wgrad_stream is not None:
+            # WGRAD reads column bundles that are disjoint from DGRAD's row
+            # scratch. Keep this layer's plan live through the final join.
+            with record_function("moe_backward_wgrad_join"):
+                current_stream = torch.cuda.current_stream()
+                current_stream.wait_stream(blockscaled_cfg.wgrad_stream)
+                grad_w2_EDF = _postprocess_wgrad(
+                    ctx.wgrad_postprocess_fn, "w2", grad_w2_EDF
+                )
+                grad_w13_EFD = _postprocess_wgrad(
+                    ctx.wgrad_postprocess_fn, "w13", grad_w13_EFD
+                )
+                for grad in (grad_w2_EDF, grad_w13_EFD):
+                    if grad is not None:
+                        grad.record_stream(current_stream)
+        if clear_parameter_grads_before_return and wgrad_destinations is not None:
+            for destination in wgrad_destinations:
+                if destination.parameter is not None:
+                    destination.parameter.grad = None
 
         # 7. Restore logical weight shapes and suppress gradients whose storage
         # was supplied and mutated by an external owner.
@@ -3230,6 +3271,7 @@ def _blockscaled_compute_config(
         mega=policy.pipeline == "mega",
         static_inference_storage=context.config.inference
         and context.config.vmm is None,
+        wgrad_stream=context._wgrad_stream,
     )
     config = (
         None
