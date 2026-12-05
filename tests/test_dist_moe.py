@@ -1443,6 +1443,130 @@ class DistMoeConfigTest(unittest.TestCase):
                 fast_math=True,
             )
 
+    def test_sm107_instruction_selection(self) -> None:
+        """Enable wide atoms only for eligible SM107 formats and tile shapes."""
+        from dist_moe.kernels.blockscaled_config import (
+            MXFP4,
+            MXFP8_E4M3,
+            NVFP4,
+            build_blockscaled_config,
+            sm107_blockscaled_config,
+        )
+
+        for fmt in (NVFP4, MXFP8_E4M3):
+            config = build_blockscaled_config(num_ctas=2, block_n=256, format=fmt)
+            for capability in ((10, 0), (10, 3)):
+                self.assertIs(sm107_blockscaled_config(config, fmt, capability), config)
+            wide = sm107_blockscaled_config(config, fmt, (10, 7))
+            self.assertTrue(wide["USE_SM107"])
+            self.assertFalse(wide["OVERLAPPING_ACCUM"])
+            self.assertEqual(wide["MMA_ATOM_N"], config["BLOCK_SIZE_N"])
+            self.assertNotIn("USE_SM107", config)
+            for unsupported in (
+                dict(config, BLOCK_SIZE_M=128),
+                dict(config, COMPACT_DECODE_ROWS=True),
+            ):
+                self.assertIs(
+                    sm107_blockscaled_config(unsupported, fmt, (10, 7)), unsupported
+                )
+            self.assertIs(sm107_blockscaled_config(config, MXFP4, (10, 7)), config)
+
+    def test_sm107_staged_two_m_atoms(self) -> None:
+        """Pair M atoms only on opted-in, swapped, full-width SM 10.7 MXFP8 tiles."""
+        from dist_moe.kernels.blockscaled_config import (
+            MXFP8_E4M3,
+            NVFP4,
+            build_blockscaled_config,
+            sm107_blockscaled_config,
+        )
+
+        for fmt, capability, ctas, n, swap, enable, expected in (
+            (MXFP8_E4M3, (10, 7), 2, 256, True, True, 2),
+            (MXFP8_E4M3, (10, 7), 2, 256, True, False, 1),
+            (MXFP8_E4M3, (10, 7), 2, 128, True, True, 1),
+            (MXFP8_E4M3, (10, 7), 2, 256, False, True, 1),
+            (MXFP8_E4M3, (10, 7), 1, 256, True, True, 1),
+            (MXFP8_E4M3, (10, 0), 2, 256, True, True, 1),
+            (NVFP4, (10, 7), 2, 256, True, True, 1),
+        ):
+            config = build_blockscaled_config(
+                num_ctas=ctas, block_n=n, swap_ab=swap, format=fmt
+            )
+            selected = sm107_blockscaled_config(
+                config, fmt, capability, staged_two_m_atoms=enable
+            )
+            self.assertEqual(selected["NUM_MMAS"], expected)
+            self.assertEqual(
+                selected["BLOCK_SIZE_M"], config["BLOCK_SIZE_M"] * expected
+            )
+            self.assertEqual(config["NUM_MMAS"], 1)
+            if expected == 2:
+                self.assertEqual(selected["NUM_TMEM_BUFFERS"], 1)
+                self.assertEqual(selected["NUM_C_STAGES"], 1)
+
+    def test_staged_two_m_atoms_training_and_prefill(self) -> None:
+        """Cover the inference width boundary and the activation-backed training policy."""
+        from dist_moe.kernels.dist_blockscaled_config import _use_staged_two_m_atoms
+        from dist_moe.kernels.grouped_gemm import _DGRAD, _FPROP, _WGRAD
+
+        buffer = torch.empty(0)
+        for problem, prefill, storage, width, expected in (
+            (_FPROP, True, buffer, 3071, False),
+            (_FPROP, True, buffer, 3072, True),
+            (_FPROP, False, buffer, 1536, True),
+            (_FPROP, False, None, 1536, False),
+            (_DGRAD, False, buffer, 1536, True),
+            (_WGRAD, False, buffer, 6144, False),
+        ):
+            self.assertEqual(
+                _use_staged_two_m_atoms(
+                    problem_type=problem,
+                    inference_prefill=prefill,
+                    activation_buffer=storage,
+                    expert_width=width,
+                ),
+                expected,
+            )
+
+    def test_sm107_prefill_smem_budget(self) -> None:
+        """Fit by bytes including launch margin, even for an oversized input preset."""
+        from dist_moe.kernels.blockscaled_config import sm107_prefill_stages
+
+        config = {"NUM_SMEM_BUFFERS": 6}
+        for stage_bytes, expected in (
+            (42 * 1024, 5),
+            (28 * 1024, 8),
+            (226 * 1024 // 8 + 1, 7),
+        ):
+            selected = sm107_prefill_stages(
+                config, lambda cfg: cfg["NUM_SMEM_BUFFERS"] * stage_bytes
+            )
+            self.assertEqual(selected["NUM_SMEM_BUFFERS"], expected)
+        with self.assertRaisesRegex(ValueError, "shared-memory budget"):
+            sm107_prefill_stages(config, lambda cfg: 227 * 1024)
+        self.assertEqual(config["NUM_SMEM_BUFFERS"], 6)
+
+    def test_sm107_mega_backward_density_selection(self) -> None:
+        """Use wide Mega below the measured row-capacity cutoff and retain the dense preset."""
+        from dist_moe.kernels.blockscaled_config import (
+            MXFP8_E4M3,
+            build_blockscaled_config,
+        )
+        from dist_moe.kernels.mega_blockscaled_grouped_gemm import (
+            _sm107_mega_backward_config,
+        )
+
+        config = build_blockscaled_config(num_ctas=2, block_n=256, format=MXFP8_E4M3)
+        device = torch.device("cuda")
+        with mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(10, 7)
+        ):
+            wide = _sm107_mega_backward_config(config, MXFP8_E4M3, device, 2047, 2)
+            dense = _sm107_mega_backward_config(config, MXFP8_E4M3, device, 2048, 2)
+        self.assertTrue(wide["USE_SM107"])
+        self.assertEqual(wide["NUM_SMEM_BUFFERS"], 5)
+        self.assertIs(dense, config)
+
     def test_nvfp4_requires_inference_and_aligned_dimensions(self) -> None:
         """Reject NVFP4 training and shapes outside the kernel contract."""
         nvfp4 = dist_moe.BlockScaledConfig(format=dist_moe.BlockScaledFormat.NVFP4)
@@ -3134,6 +3258,103 @@ class DistMoeKernelTest(unittest.TestCase):
                     0,
                 )
                 self._assert_planner_reset(context.activation_buffer)
+
+    def test_sm107_mxfp8_backward_transposed_operands(self) -> None:
+        """Match transposed MXFP8 backward dots and accumulated FP32 WGRAD exactly."""
+        if torch.cuda.get_device_capability() != (10, 7):
+            self.skipTest("requires SM 10.7")
+        from dist_moe.kernels.blockscaled_grouped_gemm import (
+            blockscaled_grouped_gemm_dgrad,
+            blockscaled_grouped_gemm_wgrad,
+        )
+
+        torch.manual_seed(17)
+        counts = (128, 0, 384)
+        splits = torch.tensor(counts, device="cuda", dtype=torch.int32)
+        rows, groups, n, k = sum(counts), len(counts), 512, 256
+
+        def operand(*shape):
+            """Generate small exact FP8 values for FP32 dot-product references."""
+            return torch.randint(-2, 3, shape, device="cuda").to(torch.float8_e4m3fn)
+
+        def ones(size):
+            """Allocate unit E8M0 scales in blocked storage."""
+            return torch.full((size,), 127, device="cuda", dtype=torch.uint8).view(
+                torch.float8_e8m0fnu
+            )
+
+        dy, x, w = operand(rows, n), operand(rows, k), operand(groups, n, k)
+        dx = blockscaled_grouped_gemm_dgrad(
+            dy,
+            w,
+            ones(rows * n // 32),
+            ones(groups * k * n // 32),
+            splits,
+        )
+        dw = torch.ones((groups, n, k), device="cuda")
+        blockscaled_grouped_gemm_wgrad(
+            dy.T,
+            x.T,
+            ones(n * rows // 32),
+            ones(k * rows // 32),
+            splits,
+            dw=dw,
+            output_accum=True,
+            out_dtype=torch.float32,
+        )
+        expected_dx = []
+        for group, (local_dy, local_x) in enumerate(
+            zip(dy.float().split(counts), x.float().split(counts), strict=True)
+        ):
+            expected_dx.append(local_dy @ w[group].float())
+            torch.testing.assert_close(
+                dw[group], 1 + local_dy.T @ local_x, atol=0, rtol=0
+            )
+        torch.testing.assert_close(
+            dx, torch.cat(expected_dx).to(dx.dtype), atol=0, rtol=0
+        )
+
+    def test_sm107_wide_k_interleaved_tail(self) -> None:
+        """Bound routed error for partial native MMA tiles using both wide-K descriptors."""
+        if torch.cuda.get_device_capability() != (10, 7):
+            self.skipTest("requires SM 10.7")
+        for fmt in (
+            dist_moe.BlockScaledFormat.MXFP8_E4M3,
+            dist_moe.BlockScaledFormat.NVFP4,
+        ):
+            policy = dist_moe.BlockScaledConfig(format=fmt, pipeline="mega")
+            ctx, case, _, w13, w2 = self._create_case(
+                num_tokens=2017,
+                top_k=6,
+                num_experts=6,
+                hidden_dim=7168,
+                intermediate_dim=1536,
+                block_scaled=policy,
+            )
+            try:
+                with torch.no_grad():
+                    actual = dist_moe.routed_experts(
+                        *case,
+                        dist_moe.prepare_block_scaled_weight(
+                            w13, policy, inference=True, fuse_swiglu=True
+                        ),
+                        dist_moe.prepare_block_scaled_weight(
+                            w2, policy, inference=True
+                        ),
+                        ctx,
+                    )
+                # Sample both ends of the token axis, including the final partial tile.
+                sample = torch.tensor(
+                    [0, 1, 127, 255, 1023, 2014, 2015, 2016], device="cuda"
+                )
+                reference = _reference_moe(*(t[sample] for t in case), w13, w2)
+                _, _, max_error, min_cosine = _blockscaled_tolerance(fmt, "fwd")
+                self.assertLess(_relative_l2(actual[sample], reference), max_error)
+                self.assertGreater(
+                    _cosine_similarity(actual[sample], reference), min_cosine
+                )
+            finally:
+                ctx.close()
 
     def test_mxfp8_staged_and_mega_inference_match_reference(self) -> None:
         """Match staged/Mega MXFP8 inference to the dense reference.

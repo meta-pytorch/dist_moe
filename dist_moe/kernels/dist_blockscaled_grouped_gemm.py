@@ -48,6 +48,7 @@ from .activation_buffer_kernel import (
     _empty_qdata,
     _prepare_activation_buffer_launch_args,
 )
+from .blockscaled_config import sm107_blockscaled_config, sm107_prefill_stages
 from .blockscaled_grouped_gemm import (
     _allocate_workspace,
     _compile_or_get,
@@ -84,11 +85,13 @@ from .dist_blockscaled_config import (
     _can_use_fused_combine_swiglu_quant,
     _can_use_fused_dispatch_quant,
     _dispatch_scale_copy_atom_aligned,
+    _estimate_staged_dist_smem_bytes,
     _make_dist_combine_config,
     _select_blockscaled_config,
     _staged_fp4_mma_atom_n,
     _staged_use_device_tensormaps,
     _use_nvfp4_high_throughput_producers,
+    _use_staged_two_m_atoms,
     _use_t6_mxfp8_prefill_fc13_unroll,
     _uses_derived_staged_pipeline,
     _validate_swap_ab_row_multiple,
@@ -682,14 +685,6 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
         problem_type=problem_type,
         config=cfg,
     )
-    use_device_tensormaps = _staged_use_device_tensormaps(
-        cfg,
-        activation_buffer=activation_buffer,
-        problem_type=problem_type,
-        m_multiple_of=m_multiple_of,
-        n=problem.N,
-        groups=problem.G,
-    )
     num_clusters = max(1, num_sms // cfg["NUM_CTAS"])
 
     local_rank = symm_mem_buffer.hdl.rank
@@ -738,6 +733,48 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
             combine_swiglu_k=combine_swiglu_k,
             c_stage_dtype=c_stage_dtype,
         )
+    forward_prefill = derive_pipeline_depth and problem_type == _FPROP
+    auto_mxfp8 = (
+        auto_selected_config
+        and problem_type in (_FPROP, _DGRAD)
+        and kernel_format is MXFP8_E4M3
+    )
+    if auto_mxfp8 or forward_prefill:
+        cfg = sm107_blockscaled_config(
+            cfg,
+            kernel_format,
+            torch.cuda.get_device_capability(b.device),
+            staged_two_m_atoms=auto_mxfp8
+            and _use_staged_two_m_atoms(
+                problem_type=problem_type,
+                inference_prefill=forward_prefill,
+                activation_buffer=activation_buffer,
+                expert_width=problem.K,
+            ),
+        )
+        if cfg.get("USE_SM107") and (
+            cfg["NUM_MMAS"] == 2 or (forward_prefill and problem.GM >= 256 * problem.G)
+        ):
+            cfg = sm107_prefill_stages(
+                cfg,
+                _estimate_staged_dist_smem_bytes,
+                format=kernel_format,
+                groups=problem.G,
+                mode=mode,
+                blockscaled_dispatch=False,
+                nvfp4_high_throughput=nvfp4_high_throughput,
+                use_global_scale_inv=use_global_scale_inv,
+                combine_swiglu_k=combine_swiglu_k,
+                c_stage_dtype=c_stage_dtype,
+            )
+    use_device_tensormaps = _staged_use_device_tensormaps(
+        cfg,
+        activation_buffer=activation_buffer,
+        problem_type=problem_type,
+        m_multiple_of=m_multiple_of,
+        n=problem.N,
+        groups=problem.G,
+    )
     kernel = _get_dist_blockscaled_kernel(
         config=cfg,
         problem_type=problem_type,
@@ -1434,14 +1471,6 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
                 "interleaved FC13 dispatch requires a 64- or 128-column "
                 f"epilogue tile; got {epilogue_cols}"
             )
-    use_device_tensormaps = _staged_use_device_tensormaps(
-        cfg,
-        activation_buffer=activation_buffer,
-        problem_type=problem_type,
-        m_multiple_of=m_multiple_of,
-        n=problem.N,
-        groups=problem.G,
-    )
     num_clusters = max(1, num_sms // cfg["NUM_CTAS"])
 
     local_rank = symm_mem_buffer.hdl.rank
@@ -1469,6 +1498,48 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
             combine_swiglu_k=None,
             c_stage_dtype=out_dtype,
         )
+    forward_prefill = derive_pipeline_depth and problem_type == _FPROP
+    auto_mxfp8 = (
+        auto_selected_config
+        and problem_type in (_FPROP, _DGRAD)
+        and kernel_format is MXFP8_E4M3
+    )
+    if auto_mxfp8 or forward_prefill:
+        cfg = sm107_blockscaled_config(
+            cfg,
+            kernel_format,
+            torch.cuda.get_device_capability(b.device),
+            staged_two_m_atoms=auto_mxfp8
+            and _use_staged_two_m_atoms(
+                problem_type=problem_type,
+                inference_prefill=forward_prefill,
+                activation_buffer=activation_buffer,
+                expert_width=problem.N // 2,
+            ),
+        )
+        if cfg.get("USE_SM107") and (
+            cfg["NUM_MMAS"] == 2 or (forward_prefill and problem.GM >= 256 * problem.G)
+        ):
+            cfg = sm107_prefill_stages(
+                cfg,
+                _estimate_staged_dist_smem_bytes,
+                format=kernel_format,
+                groups=problem.G,
+                mode=DistBlockScaledGroupedGemmKernel.DISPATCH_MODE,
+                blockscaled_dispatch=blockscaled_dispatch,
+                nvfp4_high_throughput=nvfp4_high_throughput,
+                use_global_scale_inv=use_global_scale_inv,
+                combine_swiglu_k=None,
+                c_stage_dtype=out_dtype,
+            )
+    use_device_tensormaps = _staged_use_device_tensormaps(
+        cfg,
+        activation_buffer=activation_buffer,
+        problem_type=problem_type,
+        m_multiple_of=m_multiple_of,
+        n=problem.N,
+        groups=problem.G,
+    )
     kernel = _get_dist_blockscaled_kernel(
         config=cfg,
         problem_type=problem_type,
