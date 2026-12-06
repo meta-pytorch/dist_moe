@@ -231,7 +231,7 @@ def _allocate_handle(
     device: torch.device,
     *,
     emulate_peer_buffers: bool,
-) -> Any:
+) -> tuple[torch.Tensor, Any]:
     """Allocate and rendezvous a symmetric-memory payload.
 
     Args:
@@ -242,26 +242,22 @@ def _allocate_handle(
             allocation instead of rendezvousing native symmetric memory.
 
     Returns:
-        A native or fake symmetric-memory handle.
+        The local uint8 allocation and its native or fake symmetric-memory
+        handle. The caller must keep the allocation alive for as long as it
+        uses the handle.
     """
-    if emulate_peer_buffers:
-        payload = symm_mem.empty(
-            num_bytes,
-            dtype=torch.uint8,
-            device=device,
-        )
-        return _FakeSymmetricMemory(
-            payload,
-            rank=dist.get_rank(group),
-            world_size=dist.get_world_size(group),
-        )
-
     allocation = symm_mem.empty(
         num_bytes,
         dtype=torch.uint8,
         device=device,
     )
-    return symm_mem.rendezvous(allocation, group=group)
+    if emulate_peer_buffers:
+        return allocation, _FakeSymmetricMemory(
+            allocation,
+            rank=dist.get_rank(group),
+            world_size=dist.get_world_size(group),
+        )
+    return allocation, symm_mem.rendezvous(allocation, group=group)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -411,12 +407,17 @@ class SymmetricMemoryBuffer:
     """Own one symmetric payload and its graph-visible peer pointer arrays.
 
     ``create()`` performs the collective rendezvous for a real process group or
-    creates local peer aliases for FakePG. The handle owns payload and signal
-    storage; the pointer tensors keep peer addressing explicit to Triton and
-    CuTe launches. Instances are mutable communication state and must not be
-    shared by overlapping Dist-MoE invocations.
+    creates local peer aliases for FakePG. ``allocation`` owns the local
+    payload and the handle owns peer mappings and signal storage; the pointer
+    tensors keep peer addressing explicit to Triton and CuTe launches.
+    Instances are mutable communication state and must not be shared by
+    overlapping Dist-MoE invocations.
     """
 
+    # A pooled symmetric allocator may hand a freed block to the next
+    # allocation while the handle still maps it for every peer, so the buffer
+    # holds the allocation for its whole lifetime.
+    allocation: torch.Tensor
     # Kernel launchers access this field directly using the handle's native name.
     hdl: Any
     buffer_ptrs_tensor: torch.Tensor
@@ -450,13 +451,14 @@ class SymmetricMemoryBuffer:
         if emulate_peer_buffers is None:
             emulate_peer_buffers = is_fake_process_group(group)
         num_bytes = math.prod(shape) * dtype.itemsize
-        handle = _allocate_handle(
+        allocation, handle = _allocate_handle(
             num_bytes,
             group,
             device,
             emulate_peer_buffers=emulate_peer_buffers,
         )
         return cls(
+            allocation=allocation,
             hdl=handle,
             buffer_ptrs_tensor=torch.tensor(
                 handle.buffer_ptrs,
