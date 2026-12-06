@@ -10,13 +10,16 @@ import dataclasses
 import datetime
 import tempfile
 import threading
+import types
 import unittest
+import weakref
 from functools import partial, wraps
 from typing import Any, Callable, get_args, Literal
 from unittest import mock
 
 import dist_moe
 import dist_moe._blockscaled as blockscaled_impl
+import dist_moe._buffers as buffers_impl
 import dist_moe._routing_metadata as routing_metadata_impl
 import dist_moe.api as api_impl
 import dist_moe.kernels.pdl as pdl_impl
@@ -38,6 +41,7 @@ from dist_moe._buffers import (
     _routing_ids_view,
     _routing_token_count_view,
     is_fake_symmetric_memory,
+    SymmetricMemoryBuffer,
 )
 from dist_moe._execution import (
     _resolve_parameter_grad,
@@ -1896,6 +1900,63 @@ class DistMoeBufferTest(unittest.TestCase):
                 num_activation_slots=2,
                 num_moe_layers=1,
             )
+
+    def test_buffer_owns_allocation_from_recycling_allocator(self) -> None:
+        """Keep each symmetric allocation alive for the buffer's lifetime.
+
+        A pooled symmetric-memory implementation can return a freed block to
+        the next allocation of the same size while an earlier rendezvous still
+        maps that block for every peer. The stub below recycles a block as
+        soon as its allocation tensor dies. Two equal-size buffers must report
+        distinct peer addresses, which holds only if each buffer owns its
+        allocation; otherwise dispatch and combine storage would alias.
+        """
+        free_blocks: list[torch.Tensor] = []
+
+        def empty(
+            num_bytes: int,
+            *,
+            dtype: torch.dtype,
+            device: torch.device,
+        ) -> torch.Tensor:
+            """Return a view of a recycled or new block."""
+            if free_blocks:
+                block = free_blocks.pop()
+            else:
+                block = torch.empty(num_bytes, dtype=dtype, device=device)
+            allocation = block[:]
+            weakref.finalize(allocation, free_blocks.append, block)
+            return allocation
+
+        def rendezvous(
+            allocation: torch.Tensor,
+            group: dist.ProcessGroup,
+        ) -> types.SimpleNamespace:
+            """Return a one-rank handle that does not own the allocation."""
+            del group
+            return types.SimpleNamespace(
+                rank=0,
+                world_size=1,
+                buffer_ptrs=[allocation.data_ptr()],
+                signal_pad_ptrs=[0],
+            )
+
+        recycling_symm_mem = types.SimpleNamespace(empty=empty, rendezvous=rendezvous)
+        with mock.patch.object(buffers_impl, "symm_mem", recycling_symm_mem):
+            first, second = (
+                SymmetricMemoryBuffer.create(
+                    (4, 2, 128),
+                    torch.bfloat16,
+                    mock.sentinel.group,
+                    torch.device("cuda"),
+                    emulate_peer_buffers=False,
+                )
+                for _ in range(2)
+            )
+
+        self.assertNotEqual(first.hdl.buffer_ptrs, second.hdl.buffer_ptrs)
+        for buffer in (first, second):
+            self.assertEqual(buffer.allocation.data_ptr(), buffer.hdl.buffer_ptrs[0])
 
     def test_multi_rank_fake_process_group_models_virtual_peers(self) -> None:
         """Fake symmetric memory exposes one alias for every virtual peer."""
