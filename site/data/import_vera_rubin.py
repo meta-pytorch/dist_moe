@@ -150,7 +150,7 @@ def main() -> None:
     (directory/"vera-rubin-results.json").write_text(json.dumps(data, indent=2)+"\n")
     (directory.parent/"vera-rubin-data.js").write_text("// Author-supplied VR200 measurements paired with the published GB300 matrix.\nconst VeraRubinData = "+json.dumps(data, separators=(",", ":"))+";\n")
     with (directory/"vera-rubin-results.csv").open("w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=list(data["cases"][0]))
+        writer = csv.DictWriter(file, fieldnames=list(data["cases"][0]), lineterminator="\n")
         writer.writeheader(); writer.writerows(data["cases"])
     print(f"Imported {len(data['cases'])} matched VR200 cases")
 
