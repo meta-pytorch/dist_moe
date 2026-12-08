@@ -28,9 +28,11 @@
   <title>Dist-MoE · Speed-of-light distributed expert kernels</title>
   <script>if(new URLSearchParams(location.search).get('view')==='print'){document.documentElement.classList.add('deck-print-mode');document.querySelector('meta[name="viewport"]').content='width=1440';}</script>
   <link rel="stylesheet" href="assets/katex/katex.css"><link rel="stylesheet" href="styles.css?v=mok-layout-v19-20261020"><link rel="stylesheet" href="results.css?v=width-layout-v20-20261020"><link rel="stylesheet" href="comparison.css?v=throughput-v11-20261019">
+  <link rel="stylesheet" href="vera-rubin.css?v=vera-rubin-v1-20261208">
 <link rel="stylesheet" href="presentation.css?v=mok-layout-v19-20261020"><link rel="stylesheet" href="pdf-export.css?v=throughput-v11-20261019">
   <script src="assets/katex/katex.js" defer></script>
   <script src="models.js?v=overview-ops-v17-20261020" defer></script><script src="diagrams.js?v=overview-ops-v17-20261020" defer></script><script src="examples.js?v=throughput-v11-20261019" defer></script><script src="article-layout.js?v=fusion-consistency-v16-20261020" defer></script><script src="app.js?v=overview-ops-v17-20261020" defer></script><script src="results-data.js?v=throughput-v11-20261019" defer></script><script src="results.js?v=width-layout-v20-20261020" defer></script><script src="comparison-data.js?v=throughput-v11-20261019" defer></script><script src="comparison.js?v=throughput-v11-20261019" defer></script><script src="presentation.js?v=mok-layout-v19-20261020" defer></script><script src="pdf-export.js?v=mega-backward-v15-20261020" defer></script>
+  <script src="vera-rubin-data.js?v=vera-rubin-v1-20261208" defer></script><script src="vera-rubin.js?v=vera-rubin-v1-20261208" defer></script>
 </head>
 <body>
 <a class="skip" href="#content">Skip to the article</a>
@@ -401,10 +403,11 @@
     <p class="bridge">Routing, memory planning, and tile handoffs now form one execution path. Next, measure how much useful work that path delivers.</p>
   </section>
 
-<section id="results" data-title="Standalone Performance and Hardware Peaks">
-  <h2><span>07</span> Standalone Performance and Hardware Peaks</h2>
+<section id="results" data-title="Standalone Performance on GB300 and Vera Rubin">
+  <h2><span>07</span> Standalone Performance on GB300 and Vera Rubin</h2>
     <p class="section-subtitle">Compare whole-layer iteration time and useful compute across precisions, routing imbalance, and expert widths.</p>
   <p>A routed layer spends time gathering rows, running GEMMs and SwiGLU, returning results, and computing gradients. These standalone measurements time that complete operation. Compare its useful GEMM rate with the hardware’s theoretical peak, then examine routing skew and expert width.</p>
+  <p>The GB300 figures establish the hardware context. The <a href="#vera-rubin-results">Vera Rubin comparison</a> repeats the same workload matrix across expert widths, routing imbalance, and EP settings.</p>
   <p>These are a separate Dist-MoE-only benchmark suite with <strong>zero shared experts</strong>. The earlier <a href="#mok-comparison">MoK comparison</a> includes one shared expert in both implementations. Keep their timings and useful-work counts within their own suites.</p>
   <p id="results-shape">Blackwell Ultra · T = 2,048 tokens/rank · D = 7,168 · F = 3,072 unless varied · E = 384 · top-k = 6 · one routed layer · zero shared experts.</p>
   <p class="results-peak-note" id="results-peak-note">Peak values are <strong>theoretical NVIDIA datasheet specifications</strong>, not benchmarked ceilings. Percentages compare measured useful throughput with the corresponding <strong>dense theoretical peak</strong>.</p>
@@ -481,6 +484,25 @@
     <figcaption>Only F changes; routing is balanced and the logical routed activation payload is fixed. Weights and intermediate HBM traffic do grow with F. Feature strips are proportional logical extents, not physical GPU tiles. The three points are measured widths; connecting lines guide the eye. Window whiskers are observed variation, not confidence intervals. The F = 3,072 width control is its own measurement.</figcaption>
   </figure>
   <p id="result-width-story">Useful PFLOP/s and dense-peak percentage increase across every shown width sweep. Modeled HBM rises in EP16 inference; EP64 training is roughly flat and dips at the widest setting. The byte rate divides a logical traffic model by iteration time, so larger tensors do not guarantee a larger rate; it does not measure physical DRAM throughput.</p>
+
+  <div class="vera-intro" id="vera-rubin-results">
+    <h3>Vera Rubin: Faster Execution Across the Same Workloads</h3>
+    <p id="vera-headline"></p>
+    <p>All comparisons use one routed layer, 2,048 tokens per GPU, D = 7,168, 384 experts, top-6 routing, and zero shared experts. The matrix covers EP8/16 inference, EP32/64 training, imbalance factors 1/4/8, and expert widths F = 1,536/3,072/6,144. The F = 3,072 width-sweep control retains its own measured case.</p>
+    <p class="vera-summary" id="vera-summary"></p>
+    <p class="vera-note" id="vera-method-note">These are measured GPU-plus-software comparisons. Both use CUDA graphs with ten warmups and five 30-replay timing windows. HBM uses the same analytical byte model; NVLink TX/RX are measured hardware-counter means.</p>
+    <figure class="interactive vera-figure" id="vera-rubin-figure">
+      <div class="figure-top"><div><span class="fig-number">VERA RUBIN · MATCHED RESULTS</span><h3>GB300 vs Vera Rubin: Time, Throughput, and Bandwidth</h3><p class="figure-subtitle">Compare each measured shape on both GPUs, with raw rates and iteration-time speedups.</p></div></div>
+      <div class="figure-controls"><div class="segmented" id="vera-kind" aria-label="Choose benchmark sweep"><button data-kind="balanced" aria-pressed="true">Balanced</button><button data-kind="imbalance" aria-pressed="false">Imbalance</button><button data-kind="width" aria-pressed="false">Expert width</button></div><label>Workload <select id="vera-ep" aria-label="Benchmark mode and expert-parallel GPU count"></select></label><label id="vera-variant-label" hidden>Kernel <select id="vera-variant"></select></label></div>
+      <div class="config-summary" id="vera-config"></div>
+      <div class="vera-plots" id="vera-plots"></div>
+      <div class="vera-legend"><span><i></i>GB300</span><span class="vr"><i></i>Vera Rubin (VR200)</span></div>
+      <div class="vera-table" id="vera-table"></div>
+      <div class="phase-caption" id="vera-caption" aria-live="polite"></div>
+      <figcaption>Speedup = GB300 iteration time ÷ VR200 iteration time for the same case. TFLOPs/s counts useful GEMM work per GPU, including routed-operation communication in the timer. HBM is modeled TB/s; NVLink is mean TX/RX in GB/s, with each direction shown separately. Imbalance redistributes fixed total routes. All plotted columns start at zero.</figcaption>
+    </figure>
+    <details class="technical-fold vera-methods"><summary>Measurement sources and complete downloads</summary><p>The author-supplied VR200 isolated-layer workbook repeats all 63 named cases in the <a href="data/standalone-results.json">published GB300 snapshot</a>. Matching uses mode, EP, precision, pipeline, category, F, and imbalance. Its GB300 reference columns agree with that snapshot to their recorded precision. Training figures include forward + backward; inference figures include forward. Timing windows are observed measurements rather than confidence intervals. These isolated cases do not exercise activation packing across multiple layers.</p><p><a href="data/vera-rubin-results.csv" download>Download all 63 VR200 measurements as CSV</a> · <a href="data/vera-rubin-results.json" download>Download the VR200 snapshot and method metadata as JSON</a></p></details>
+  </div>
 
   <p class="bridge">The measurements show how routing and expert width change the work available to each GPU. Use the API below to choose the kernel policy and memory budget for your model.</p>
 </section>

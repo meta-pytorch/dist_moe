@@ -1,0 +1,47 @@
+/* Matched GPU comparisons use one data snapshot for both charts and raw rows. */
+.vera-intro{margin-top:36px}
+.vera-intro h3{font-size:27px;margin-bottom:10px}
+.vera-summary{color:var(--muted);font-size:14px}
+.vera-note{border-left:2px solid var(--blue);padding:10px 15px;background:var(--blue-soft);font-size:14px;line-height:1.6;max-width:none}
+.vera-figure .figure-controls{flex-wrap:wrap}
+.vera-plots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px;padding:18px 24px 8px}
+.vera-chart{min-width:0;margin:0;padding:0}
+.vera-chart h4{font-size:18px;line-height:1.3;margin:0 0 8px;color:var(--muted)}
+.vera-chart-area{padding:35px 4px 65px 48px}
+.vera-plot{position:relative;height:230px}
+.vera-tick{position:absolute;left:0;right:0;border-top:1px solid var(--line)}
+.vera-tick:first-child{border-color:var(--faint)}
+.vera-tick b{position:absolute;right:100%;transform:translateY(-50%);margin-right:9px;line-height:1;font-size:13px;font-weight:400;color:var(--faint)}
+.vera-reference{border-top:2px dashed var(--faint)}
+.vera-groups{position:relative;height:100%;display:grid;grid-template-columns:repeat(var(--groups),minmax(0,1fr));gap:20px;padding:0 6px}
+.vera-group{position:relative;height:100%;min-width:0;display:flex;gap:7px}
+.vera-track{position:relative;min-width:0;flex:1;height:100%;display:flex;justify-content:center;align-items:flex-end}
+.vera-bar{position:relative;flex:none;width:min(42px,90%);border-radius:3px 3px 0 0}
+.vera-bar.gb{background:var(--blue)}
+.vera-bar.vr{background:var(--green)}
+.vera-bar>span{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);margin-bottom:6px;font-size:13px;line-height:1;white-space:nowrap;font-variant-numeric:tabular-nums}
+.vera-condition{position:absolute;top:100%;left:50%;transform:translateX(-50%);width:100%;margin-top:10px;font-size:14px;line-height:1.25;text-align:center;color:var(--muted)}
+.vera-condition strong{display:block;color:var(--green);font-size:14px;margin-top:5px;font-weight:600}
+.vera-legend{display:flex;justify-content:center;gap:22px;padding:0 24px 15px;font-size:14px;color:var(--muted)}
+.vera-legend span{display:inline-flex;gap:8px;align-items:center}
+.vera-legend i{width:18px;height:12px;border-radius:2px;background:var(--blue)}
+.vera-legend .vr i{background:var(--green)}
+.vera-table{padding:0 20px 6px;overflow:visible}
+.vera-table table{width:100%;min-width:0;table-layout:fixed;font-size:13px;line-height:1.4}
+.vera-table th,.vera-table td{text-align:right;padding:9px 6px;vertical-align:middle;white-space:normal}
+.vera-table th{font-size:12px;letter-spacing:0;text-transform:none;color:var(--muted)}
+.vera-table th:first-child{width:17%;text-align:left}
+.vera-table th:nth-child(2),.vera-table td:nth-child(2){width:9%;text-align:left}
+.vera-table tbody th{font-size:13px;color:var(--ink);font-weight:500}
+.vera-table tbody td{font-variant-numeric:tabular-nums}
+.vera-provider.gb{color:var(--blue)}
+.vera-provider.vr{color:var(--green)}
+.vera-methods{font-size:14px;line-height:1.6}
+@media(max-width:1100px){.vera-plots{grid-template-columns:1fr;padding:16px 18px;gap:15px}.vera-plot{height:230px}}
+@media(max-width:650px){
+ .vera-figure .figure-top>div{grid-template-columns:1fr;width:100%;gap:8px}.vera-figure .figure-subtitle{grid-column:1}
+ .vera-chart h4{font-size:17px}.vera-chart-area{padding-left:44px;padding-bottom:90px}.vera-groups{gap:13px;padding:0}.vera-bar>span{font-size:12px}.vera-condition{font-size:13px}.vera-table{padding:0 15px 10px}
+ .vera-table thead{display:none}.vera-table table,.vera-table tbody{display:block;width:100%}.vera-table tbody tr{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--line);padding:10px 0}
+ .vera-table tbody th,.vera-table tbody td,.vera-table tbody th:first-child,.vera-table tbody td:nth-child(2){display:block;width:auto;border:0;text-align:left;padding:6px;font-size:14px}
+ .vera-table tbody th{grid-column:1/-1}.vera-table tbody td:before{content:attr(data-label);display:block;font-size:11px;line-height:1.4;color:var(--faint);margin-bottom:3px}
+}

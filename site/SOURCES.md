@@ -339,3 +339,24 @@ The paper reports effective expert-FFN throughput from the median of 100
 slowest-rank timings after 500 warmups. Its Table 1 gives exact MXFP8 timings
 for MoK and the fastest baseline, but not all series in the four plots. Those
 timings are not used to reconstruct missing chart values.
+
+## Vera Rubin versus GB300
+
+The author-supplied `DIST_MOE_isolated_bench_VR200.xlsx` provides 63 measured
+layer records and matching GB300 reference values. Public measurements are in
+[`vera-rubin-results.json`](data/vera-rubin-results.json) and
+[`vera-rubin-results.csv`](data/vera-rubin-results.csv). The importer matches
+mode, EP, precision, pipeline, category, F, and imbalance against the existing
+GB300 standalone snapshot, checks its embedded references, and retains the
+separately measured F = 3,072 width controls.
+
+The new comparison displays BF16, MXFP8 Mega, and NVFP4 Mega across every
+measured shape and EP setting; downloads retain all 63 source cases. Rates use
+the recorded useful TFLOP/s per GPU. HBM is the common analytical useful-byte
+model divided by layer time. Mean NVLink TX/RX come from hardware counters.
+VR200 has combined-window endpoints, without the original per-window arrays or
+per-rank receive counts, so none are synthesized. The imbalance cost plot uses
+time growth divided by the reported imbalance factor, relative to each GPU's
+own balanced control. It does not establish higher whole-layer throughput from
+imbalanced routing. Software differences are explicit; VR200 rates are not
+normalized to GB300 hardware peaks.

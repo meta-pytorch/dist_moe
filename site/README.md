@@ -113,6 +113,9 @@ string; physical VMM section details require `plan_memory(..., device=...)` on a
 - `results-data.js`: 63-case Dist-MoE-only suite with zero shared experts.
 - `comparison-data.js`: 110 executions, 44 matched MoK workloads, and 66 Dist
   pipeline pairs, with one BF16 shared expert in both implementations.
+- `vera-rubin-data.js`: 63 VR200 runs matched to the GB300 standalone case IDs.
+  The article compares balanced, imbalance, and width sweeps using BF16,
+  MXFP8 Mega, and NVFP4 Mega; complete source downloads retain every pipeline.
 - `data/`: matching JSON/CSV downloads and comparison measurement definitions.
 
 Keep timing populations and useful-work counts within their own suites. Rates
@@ -126,6 +129,17 @@ Regenerate standalone downloads after editing its shared snapshot:
 ```sh
 python3 site/data/export_results.py
 ```
+
+Import an updated author-supplied VR200 layer workbook, validating its embedded
+GB300 references and preserving the independent width controls:
+
+```sh
+python3 site/data/import_vera_rubin.py /path/to/VR200-results.xlsx
+```
+
+This regenerates the shared VR200 JSON/CSV downloads and JavaScript snapshot.
+GPU and software versions differ between these runs. The comparison uses useful
+compute, measured mean NVLink TX/RX, and the common analytical HBM byte model.
 
 Read [SOURCES.md](SOURCES.md) before changing arithmetic or a source claim, and
 [VALIDATION.md](VALIDATION.md) for the audit and required checks. Preserve measured

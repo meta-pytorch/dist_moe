@@ -99,3 +99,10 @@ For the expert-width result slide, validate the four enlarged plots and two
 combined raw tables. Preserve all 21 width cases and their useful throughput,
 theoretical peak percentages, and modeled HBM rates. Check table glyphs and
 width labels against their workload row bounds at each supported viewport.
+
+Validate the Vera Rubin comparison against all 63 source rows and embedded
+GB300 references. Visit every balanced, imbalance, and width selection across
+available EPs and kernels; the Mega-only MXFP8 views cover 45 matched cases.
+Verify time ratios, useful rates, directional NVLink means, modeled HBM values,
+and the separate width controls. Check zero-based bar heights, all raw table
+cells, mobile layout, keyboard controls, and restoration after deck use.
