@@ -307,9 +307,11 @@ class BlockScaledConfig:
         if self.weight_only and (
             self.format is not BlockScaledFormat.NVFP4 or self.pipeline != "mega"
         ):
-            raise ValueError("weight_only (W4A16) requires NVFP4 and pipeline='mega'")
+            raise ValueError(
+                "weight_only is currently supported only for NVFP4 with pipeline='mega'"
+            )
         if self.weight_only and self.kernel_config is not None:
-            raise ValueError("weight_only (W4A16) does not accept a kernel_config")
+            raise ValueError("weight_only NVFP4 does not accept a kernel_config")
         if self.kernel_config is not None:
             expected_k = 128
             if self.kernel_config.block_k != expected_k:
@@ -570,13 +572,13 @@ class Config:
             and self.block_scaled.weight_only
             and self.activation != "swiglu"
         ):
-            raise ValueError("weight_only (W4A16) supports plain SwiGLU only")
+            raise ValueError("weight_only NVFP4 inference supports plain SwiGLU only")
         if (
             self.block_scaled is not None
             and self.block_scaled.weight_only
             and self.vmm is not None
         ):
-            raise ValueError("weight_only (W4A16) requires device-only scratch")
+            raise ValueError("weight_only NVFP4 inference requires device-only scratch")
         if self.block_scaled is not None:
             _validate_block_scaled_config(self)
 
@@ -1658,6 +1660,21 @@ def create_context(  # noqa: C901
             f"world_size={world_size}"
         )
     device = _resolve_cuda_device(device)
+    if (
+        config.inference
+        and config.block_scaled is not None
+        and config.block_scaled.weight_only
+        and config.num_sms is not None
+    ):
+        from .kernels._environment import num_sms_per_device
+
+        device_sms = num_sms_per_device(device)
+        if config.num_sms > device_sms:
+            raise ValueError(
+                f"weight_only Mega inference needs num_sms <= {device_sms}, "
+                f"the device's SM count, so its CTAs are co-resident; got "
+                f"{config.num_sms}"
+            )
     plan = plan_memory(config, world_size, device=device)
     if emulate_peer_buffers is None:
         emulate_peer_buffers = is_fake_process_group(group)

@@ -318,8 +318,9 @@ def _pin_nvfp4_global_scales(w_EXY: torch.Tensor) -> torch.Tensor:
     NVFP4 preparation sets the global scale to ``2688 * reciprocal(amax)``,
     which is exactly ``2**m`` at ``amax = 2688 * 2**-m``. Then W4A16 Mega's
     FP32 scaling of the accumulator equals the BF16 kernels on the
-    dequantized weights, whose global scale is folded in exactly. Experts cycle through three such amaxes, all
-    above the random weights' magnitude, so their scales differ.
+    dequantized weights, whose global scale is folded in exactly. Experts
+    cycle through three such amaxes, all above the random weights' magnitude,
+    so their scales differ.
 
     Args:
         w_EXY: BF16 expert weights; every element below ``0.65625``.
@@ -338,23 +339,65 @@ def _pin_nvfp4_global_scales(w_EXY: torch.Tensor) -> torch.Tensor:
     return w_EXY
 
 
-def _dequantize_prepared_nvfp4(weight: dist_moe.PreparedWeight) -> torch.Tensor:
-    """Return the BF16 weights a canonical prepared NVFP4 weight encodes.
-
-    Exact when the inverse global scales are powers of two
-    (``_pin_nvfp4_global_scales``).
+def _deinterleave_w13_rows(rows_ENK: torch.Tensor) -> torch.Tensor:
+    """Invert ``_interleave_w13_rows`` back to canonical ``[gate; up]`` order.
 
     Args:
-        weight: Prepared NVFP4 weight without ``fuse_swiglu``.
+        rows_ENK: Interleaved W13 rows ``[E, 2F, K]`` in adjacent gate/up
+            groups of eight.
 
     Returns:
-        BF16 weights ``[E, N, K]``.
+        Canonical ``[E, 2F, K]`` rows with all F gate rows before all F up rows.
+    """
+    experts, doubled_intermediate, width = rows_ENK.shape
+    paired_EB28K = rows_ENK.view(experts, doubled_intermediate // 16, 2, 8, width)
+    return torch.cat(
+        (
+            paired_EB28K[:, :, 0].reshape(experts, -1, width),
+            paired_EB28K[:, :, 1].reshape(experts, -1, width),
+        ),
+        dim=1,
+    )
+
+
+def _dequantize_prepared_nvfp4(weight: dist_moe.PreparedWeight) -> torch.Tensor:
+    """Return the BF16 weights a prepared NVFP4 weight encodes.
+
+    Exact when the inverse global scales are powers of two
+    (``_pin_nvfp4_global_scales``). Handles both canonical weights and W13
+    weights prepared with ``fuse_swiglu=True``.
+
+    Args:
+        weight: Prepared NVFP4 weight (canonical or ``fuse_swiglu=True``).
+
+    Returns:
+        Canonical BF16 weights ``[E, N, K]``.
     """
     assert weight.fprop_scale is not None and weight.global_scale_inv is not None
     w_ENK = dequantize_nvfp4(
         weight.fprop_data.view(torch.uint8), weight.fprop_scale.view(torch.uint8)
     )
+    if weight._interleaved_fc13:
+        w_ENK = _deinterleave_w13_rows(w_ENK)
     return (w_ENK.float() * weight.global_scale_inv[:, None, None]).to(torch.bfloat16)
+
+
+# Calibrated W4A16 (NVFP4 weights, BF16 activations) numerical bounds on
+# unpinned random weights (arbitrary FP32 per-expert global scales):
+# - against BF16 on the same dequantized weights (differs only by folding the
+#   non-power-of-two global_scale_inv into BF16 weights vs epilogue scaling);
+# - against BF16 on the original weights (NVFP4 weight-only quantization error,
+#   much tighter than W4A4 NVFP4's 0.29 / 0.955).
+_W4A16_UNPINNED_DEQ_REL_L2 = 1e-2
+_W4A16_UNPINNED_DEQ_COSINE = 0.9999
+_W4A16_ORIG_REL_L2 = 0.20
+_W4A16_ORIG_COSINE = 0.98
+
+
+def _assert_not_all_power_of_two(scales: torch.Tensor | None) -> None:
+    """Assert that per-expert FP32 scales include realistic non-power-of-two values."""
+    assert scales is not None
+    assert not bool((torch.frexp(scales).mantissa == 0.5).all())
 
 
 def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -5695,30 +5738,209 @@ class DistMoeKernelTest(unittest.TestCase):
                         activation=activation,
                     )
 
-    def test_w4a16_mega_inference_matches_bf16_and_replays(self) -> None:
-        """Run weight-only NVFP4 Mega inference through the public API.
+    def test_w4a16_level1_weight_preparation_matches_reference(self) -> None:
+        """Level 1: ``weight_q`` equals ``weight_q_reference`` bit for bit.
 
-        One rank drives the fused dispatch/combine kernel through local
-        pointers. Eager output equals the public BF16 inference call on the
-        dequantized weights bit for bit (power-of-two global scales), is
-        within NVFP4's tolerance of the public BF16 call on the original
-        weights, and the launch carves its operands from the planned context
-        scratch. Non-strict ``make_fx`` keeps the registered operation, and one
-        CUDA graph replays new inputs, an all-inactive token (an exact zero
-        row) and an in-place refill of the prepared weight storage, each
-        bitwise equal to eager. A W13 prepared without ``fuse_swiglu`` is
-        rejected before launch.
+        Without Four Over Six (stacked PR), weight-only NVFP4 preparation
+        reuses the canonical NVFP4 quantizer unchanged for both canonical and
+        fused-SwiGLU layouts.
         """
         policy = dist_moe.BlockScaledConfig(
             format=dist_moe.BlockScaledFormat.NVFP4,
             pipeline="mega",
             weight_only=True,
         )
-        context, case_a, case_b, w13_EFD, w2_EDF = self._create_case(
+        reference_policy = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4,
+            pipeline="mega",
+        )
+        context, _case_a, _case_b, w13_EFD, w2_EDF = self._create_case(
             block_scaled=policy
         )
-        w13_EFD = _pin_nvfp4_global_scales(w13_EFD)
-        w2_EDF = _pin_nvfp4_global_scales(w2_EDF)
+        try:
+            for weight, fuse_swiglu in (
+                (w13_EFD, True),
+                (w13_EFD, False),
+                (w2_EDF, False),
+            ):
+                actual = dist_moe.prepare_block_scaled_weight(
+                    weight, policy, inference=True, fuse_swiglu=fuse_swiglu
+                )
+                expected = dist_moe.prepare_block_scaled_weight(
+                    weight, reference_policy, inference=True, fuse_swiglu=fuse_swiglu
+                )
+                for field_name in (
+                    "fprop_data",
+                    "fprop_scale",
+                    "global_scale",
+                    "global_scale_inv",
+                ):
+                    actual_tensor = getattr(actual, field_name)
+                    expected_tensor = getattr(expected, field_name)
+                    assert actual_tensor is not None and expected_tensor is not None
+                    torch.testing.assert_close(
+                        actual_tensor.view(torch.uint8),
+                        expected_tensor.view(torch.uint8),
+                        rtol=0,
+                        atol=0,
+                    )
+        finally:
+            context.close()
+
+    def test_w4a16_level2_inference_matches_bf16_on_dequantized_weights(self) -> None:
+        """Level 2: ``(weight_q -> W4A16 dist_moe)`` matches ``(weight_q -> weight_dq -> BF16 dist_moe)``.
+
+        Exercises the public ``routed_experts`` API on both sides across every
+        W4A16 token tile (``block_n`` 16, 32, 64 and 128). With power-of-two
+        inverse global scales, folding ``global_scale_inv`` into BF16 weights
+        is exact and the two public calls match bit for bit. With ordinary
+        unpinned weights (arbitrary FP32 global scales), the two match within
+        the single BF16-weight rounding bound (``relative_l2 < 1e-2``,
+        ``cosine > 0.9999``).
+        """
+        policy = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4,
+            pipeline="mega",
+            weight_only=True,
+        )
+        tile_cases = (
+            (8, 256, 256, 16),
+            (48, 512, 256, 32),
+            (96, 512, 256, 64),
+            (256, 512, 256, 128),
+        )
+        for num_tokens, hidden_dim, intermediate_dim, expected_block_n in tile_cases:
+            with self.subTest(block_n=expected_block_n, num_tokens=num_tokens):
+                self.assertEqual(
+                    w4a16_mega_impl.w4a16_mega_block_n(num_tokens * 2, 4),
+                    expected_block_n,
+                )
+                context, case_a, _case_b, raw_w13_EFD, raw_w2_EDF = self._create_case(
+                    num_tokens=num_tokens,
+                    hidden_dim=hidden_dim,
+                    intermediate_dim=intermediate_dim,
+                    block_scaled=policy,
+                )
+                bf16_context = self._create_case(
+                    num_tokens=num_tokens,
+                    hidden_dim=hidden_dim,
+                    intermediate_dim=intermediate_dim,
+                )[0]
+                try:
+                    with torch.no_grad():
+                        pin_w13 = _pin_nvfp4_global_scales(raw_w13_EFD)
+                        pin_w2 = _pin_nvfp4_global_scales(raw_w2_EDF)
+                        pw13 = dist_moe.prepare_block_scaled_weight(
+                            pin_w13, policy, inference=True, fuse_swiglu=True
+                        )
+                        pw2 = dist_moe.prepare_block_scaled_weight(
+                            pin_w2, policy, inference=True
+                        )
+                        w4_pin_TD = dist_moe.routed_experts(*case_a, pw13, pw2, context)
+                        bf16_pin_dq_TD = dist_moe.routed_experts(
+                            *case_a,
+                            _dequantize_prepared_nvfp4(pw13),
+                            _dequantize_prepared_nvfp4(pw2),
+                            bf16_context,
+                        )
+                        _assert_bitwise_equal(w4_pin_TD, bf16_pin_dq_TD)
+
+                        # Unpinned weights carry arbitrary FP32 global scales.
+                        raw_pw13 = dist_moe.prepare_block_scaled_weight(
+                            raw_w13_EFD, policy, inference=True, fuse_swiglu=True
+                        )
+                        raw_pw2 = dist_moe.prepare_block_scaled_weight(
+                            raw_w2_EDF, policy, inference=True
+                        )
+                        _assert_not_all_power_of_two(raw_pw13.global_scale_inv)
+                        _assert_not_all_power_of_two(raw_pw2.global_scale_inv)
+                        w4_raw_TD = dist_moe.routed_experts(
+                            *case_a, raw_pw13, raw_pw2, context
+                        )
+                        bf16_raw_dq_TD = dist_moe.routed_experts(
+                            *case_a,
+                            _dequantize_prepared_nvfp4(raw_pw13),
+                            _dequantize_prepared_nvfp4(raw_pw2),
+                            bf16_context,
+                        )
+                        self.assertLess(
+                            _relative_l2(w4_raw_TD, bf16_raw_dq_TD),
+                            _W4A16_UNPINNED_DEQ_REL_L2,
+                        )
+                        self.assertGreater(
+                            _cosine_similarity(w4_raw_TD, bf16_raw_dq_TD),
+                            _W4A16_UNPINNED_DEQ_COSINE,
+                        )
+                finally:
+                    context.close()
+                    bf16_context.close()
+
+    def test_w4a16_level3_inference_matches_bf16_on_original_weights(self) -> None:
+        """Level 3: ``(weight_q -> W4A16 dist_moe)`` matches ``(weight -> BF16 dist_moe)``.
+
+        Uses ordinary unpinned weights with arbitrary FP32 per-expert global
+        scales through both public ``routed_experts`` paths at calibrated
+        W4A16 tolerances (tighter than W4A4 NVFP4).
+        """
+        policy = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4,
+            pipeline="mega",
+            weight_only=True,
+        )
+        context, case_a, _case_b, raw_w13_EFD, raw_w2_EDF = self._create_case(
+            num_tokens=48,
+            hidden_dim=512,
+            intermediate_dim=256,
+            block_scaled=policy,
+        )
+        bf16_context = self._create_case(
+            num_tokens=48, hidden_dim=512, intermediate_dim=256
+        )[0]
+        try:
+            with torch.no_grad():
+                prepared_w13 = dist_moe.prepare_block_scaled_weight(
+                    raw_w13_EFD, policy, inference=True, fuse_swiglu=True
+                )
+                prepared_w2 = dist_moe.prepare_block_scaled_weight(
+                    raw_w2_EDF, policy, inference=True
+                )
+                _assert_not_all_power_of_two(prepared_w13.global_scale_inv)
+                _assert_not_all_power_of_two(prepared_w2.global_scale_inv)
+                w4a16_TD = dist_moe.routed_experts(
+                    *case_a, prepared_w13, prepared_w2, context
+                )
+                dense_TD = dist_moe.routed_experts(
+                    *case_a, raw_w13_EFD, raw_w2_EDF, bf16_context
+                )
+                self.assertLess(_relative_l2(w4a16_TD, dense_TD), _W4A16_ORIG_REL_L2)
+                self.assertGreater(
+                    _cosine_similarity(w4a16_TD, dense_TD), _W4A16_ORIG_COSINE
+                )
+        finally:
+            context.close()
+            bf16_context.close()
+
+    def test_w4a16_mega_inference_runtime_and_cuda_graph(self) -> None:
+        """Verify planned scratch, ``make_fx``, CUDA graph replay/refill and guards.
+
+        Checks that the fused launch carves its operands from the planned
+        context scratch, non-strict ``make_fx`` retains the registered op, one
+        CUDA graph replays new inputs, an all-inactive token (exact zero row),
+        and an in-place refill of prepared weights bitwise equal to eager and
+        to BF16 on the dequantized weights, W13 without ``fuse_swiglu`` is
+        rejected before launch, and ``create_context`` rejects ``num_sms``
+        above the device SM count.
+        """
+        policy = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4,
+            pipeline="mega",
+            weight_only=True,
+        )
+        context, case_a, case_b, raw_w13_EFD, raw_w2_EDF = self._create_case(
+            block_scaled=policy
+        )
+        w13_EFD = _pin_nvfp4_global_scales(raw_w13_EFD)
+        w2_EDF = _pin_nvfp4_global_scales(raw_w2_EDF)
         num_experts = w13_EFD.shape[0]
         hidden_dim, intermediate_dim = w2_EDF.shape[1:]
         padded_case = tuple(tensor.clone() for tensor in case_b)
@@ -5727,17 +5949,16 @@ class DistMoeKernelTest(unittest.TestCase):
 
         def prepare(
             w13: torch.Tensor, w2: torch.Tensor
-        ) -> tuple[dist_moe.PreparedWeight, ...]:
-            """Prepare fused W13, W2 and the canonical reference W13."""
+        ) -> tuple[dist_moe.PreparedWeight, dist_moe.PreparedWeight]:
+            """Prepare fused W13 and W2 for W4A16 Mega inference."""
             return (
                 dist_moe.prepare_block_scaled_weight(
                     w13, policy, inference=True, fuse_swiglu=True
                 ),
                 dist_moe.prepare_block_scaled_weight(w2, policy, inference=True),
-                dist_moe.prepare_block_scaled_weight(w13, policy, inference=True),
             )
 
-        prepared_w13, prepared_w2, reference_w13 = prepare(w13_EFD, w2_EDF)
+        prepared_w13, prepared_w2 = prepare(w13_EFD, w2_EDF)
         bf16_context = self._create_case()[0]
 
         def run(
@@ -5755,120 +5976,127 @@ class DistMoeKernelTest(unittest.TestCase):
                 context,
             )
 
-        with torch.no_grad():
-            with mock.patch.object(
-                w4a16_mega_impl,
-                "w4a16_mega_fprop",
-                wraps=w4a16_mega_impl.w4a16_mega_fprop,
-            ) as fused:
-                eager_TD = run(*case_a)
-            self.assertEqual(fused.call_count, 1)
-            launch = fused.call_args.kwargs
-            # The launch carves its rows and counters from the context's
-            # planned scratch; the plan bounds this call's receive capacity.
-            activation_buffer = context.activation_buffer
-            assert activation_buffer is not None
-            self.assertEqual(
-                launch["operand_storage"].data_ptr(),
-                activation_buffer.buffer.data_ptr(),
-            )
-            self.assertGreaterEqual(
-                context.memory_plan.inference_operand_bytes,
-                w4a16_mega_impl.w4a16_mega_operand_bytes(
-                    num_rows=launch["num_rows"],
-                    num_experts=num_experts,
-                    hidden_dim=hidden_dim,
-                    intermediate_dim=intermediate_dim,
-                ),
-            )
-
-            def reference(
-                inputs: tuple[torch.Tensor, ...],
-                w13: dist_moe.PreparedWeight,
-                w2: dist_moe.PreparedWeight,
-            ) -> torch.Tensor:
-                """Run the public BF16 inference call on the dequantized weights."""
-                return dist_moe.routed_experts(
-                    *inputs,
-                    _dequantize_prepared_nvfp4(w13),
-                    _dequantize_prepared_nvfp4(w2),
-                    bf16_context,
+        try:
+            with torch.no_grad():
+                with mock.patch.object(
+                    w4a16_mega_impl,
+                    "w4a16_mega_fprop",
+                    wraps=w4a16_mega_impl.w4a16_mega_fprop,
+                ) as fused:
+                    eager_TD = run(*case_a)
+                self.assertEqual(fused.call_count, 1)
+                launch = fused.call_args.kwargs
+                activation_buffer = context.activation_buffer
+                assert activation_buffer is not None
+                self.assertEqual(
+                    launch["operand_storage"].data_ptr(),
+                    activation_buffer.buffer.data_ptr(),
+                )
+                self.assertGreaterEqual(
+                    context.memory_plan.inference_operand_bytes,
+                    w4a16_mega_impl.w4a16_mega_operand_bytes(
+                        num_rows=launch["num_rows"],
+                        num_experts=num_experts,
+                        hidden_dim=hidden_dim,
+                        intermediate_dim=intermediate_dim,
+                    ),
                 )
 
-            _assert_bitwise_equal(
-                eager_TD, reference(case_a, reference_w13, prepared_w2)
-            )
-            # The original weights through the same BF16 call bound the NVFP4
-            # quantization error.
-            dense_TD = dist_moe.routed_experts(*case_a, w13_EFD, w2_EDF, bf16_context)
-            _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
-                policy.format, "fwd"
-            )
-            self.assertLess(_relative_l2(eager_TD, dense_TD), relative_l2)
-            self.assertGreater(_cosine_similarity(eager_TD, dense_TD), cosine)
+                def reference(
+                    inputs: tuple[torch.Tensor, ...],
+                    w13: dist_moe.PreparedWeight,
+                    w2: dist_moe.PreparedWeight,
+                ) -> torch.Tensor:
+                    """Run public BF16 inference on the dequantized weights."""
+                    return dist_moe.routed_experts(
+                        *inputs,
+                        _dequantize_prepared_nvfp4(w13),
+                        _dequantize_prepared_nvfp4(w2),
+                        bf16_context,
+                    )
 
-            traced = make_fx(run)(*case_a)
-            self.assertIn(
-                torch.ops.dist_moe.block_scaled_forward.default,
-                {
-                    node.target
-                    for node in traced.graph.nodes
-                    if node.op == "call_function"
-                },
-            )
-            _assert_bitwise_equal(traced(*case_b), run(*case_b))
+                _assert_bitwise_equal(
+                    eager_TD, reference(case_a, prepared_w13, prepared_w2)
+                )
 
-            static_inputs = tuple(tensor.clone() for tensor in case_a)
-            run(*static_inputs)
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                captured_TD = run(*static_inputs)
-            for inputs in (case_a, case_b, padded_case):
-                for static, value in zip(static_inputs, inputs, strict=True):
-                    static.copy_(value)
+                traced = make_fx(run)(*case_a)
+                self.assertIn(
+                    torch.ops.dist_moe.block_scaled_forward.default,
+                    {
+                        node.target
+                        for node in traced.graph.nodes
+                        if node.op == "call_function"
+                    },
+                )
+                _assert_bitwise_equal(traced(*case_b), run(*case_b))
+
+                static_inputs = tuple(tensor.clone() for tensor in case_a)
+                run(*static_inputs)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured_TD = run(*static_inputs)
+                for inputs in (case_a, case_b, padded_case):
+                    for static, value in zip(static_inputs, inputs, strict=True):
+                        static.copy_(value)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    replayed_TD = captured_TD.clone()
+                    _assert_bitwise_equal(replayed_TD, run(*inputs))
+                    _assert_bitwise_equal(
+                        replayed_TD, reference(inputs, prepared_w13, prepared_w2)
+                    )
+                self.assertEqual(torch.count_nonzero(replayed_TD[-1]).item(), 0)
+                before_refill_TD = replayed_TD
+
+                new_w13_EFD = _pin_nvfp4_global_scales(
+                    torch.randn_like(w13_EFD) * hidden_dim**-0.5
+                )
+                new_w2_EDF = _pin_nvfp4_global_scales(
+                    torch.randn_like(w2_EDF) * intermediate_dim**-0.5
+                )
+                new_w13, new_w2 = prepare(new_w13_EFD, new_w2_EDF)
+                for target, source in ((prepared_w13, new_w13), (prepared_w2, new_w2)):
+                    for name in (
+                        "fprop_data",
+                        "fprop_scale",
+                        "global_scale",
+                        "global_scale_inv",
+                    ):
+                        getattr(target, name).copy_(getattr(source, name))
                 graph.replay()
                 torch.cuda.synchronize()
-                replayed_TD = captured_TD.clone()
-                _assert_bitwise_equal(replayed_TD, run(*inputs))
+                refilled_TD = captured_TD.clone()
+                self.assertFalse(torch.equal(refilled_TD, before_refill_TD))
                 _assert_bitwise_equal(
-                    replayed_TD, reference(inputs, reference_w13, prepared_w2)
+                    refilled_TD,
+                    dist_moe.routed_experts(*padded_case, new_w13, new_w2, context),
                 )
-            self.assertEqual(torch.count_nonzero(replayed_TD[-1]).item(), 0)
-            before_refill_TD = replayed_TD
+                _assert_bitwise_equal(
+                    refilled_TD, reference(padded_case, new_w13, new_w2)
+                )
 
-            # A weight reload refills the captured prepared storage in place;
-            # replay must read the new bytes at the captured addresses.
-            new_w13_EFD = _pin_nvfp4_global_scales(
-                torch.randn_like(w13_EFD) * hidden_dim**-0.5
-            )
-            new_w2_EDF = _pin_nvfp4_global_scales(
-                torch.randn_like(w2_EDF) * intermediate_dim**-0.5
-            )
-            new_w13, new_w2, new_reference_w13 = prepare(new_w13_EFD, new_w2_EDF)
-            for target, source in ((prepared_w13, new_w13), (prepared_w2, new_w2)):
-                for name in (
-                    "fprop_data",
-                    "fprop_scale",
-                    "global_scale",
-                    "global_scale_inv",
-                ):
-                    getattr(target, name).copy_(getattr(source, name))
-            graph.replay()
-            torch.cuda.synchronize()
-            refilled_TD = captured_TD.clone()
-            self.assertFalse(torch.equal(refilled_TD, before_refill_TD))
-            _assert_bitwise_equal(
-                refilled_TD,
-                dist_moe.routed_experts(*padded_case, new_w13, new_w2, context),
-            )
-            _assert_bitwise_equal(
-                refilled_TD, reference(padded_case, new_reference_w13, new_w2)
-            )
+                unfused_w13 = dist_moe.prepare_block_scaled_weight(
+                    w13_EFD, policy, inference=True
+                )
+                with self.assertRaisesRegex(ValueError, "fuse_swiglu"):
+                    dist_moe.routed_experts(*case_a, unfused_w13, prepared_w2, context)
 
-            with self.assertRaisesRegex(ValueError, "fuse_swiglu"):
-                dist_moe.routed_experts(*case_a, reference_w13, prepared_w2, context)
-        bf16_context.close()
+                device = w13_EFD.device
+                device_sms = torch.cuda.get_device_properties(
+                    device
+                ).multi_processor_count
+                with self.assertRaisesRegex(ValueError, "num_sms"):
+                    dist_moe.create_context(
+                        group=dist.group.WORLD,
+                        config=dataclasses.replace(
+                            context.config, num_sms=device_sms + 1
+                        ),
+                        device=device,
+                    )
+        finally:
+            context.close()
+            bf16_context.close()
 
     def test_single_rank_forward_and_backward_match_reference(self) -> None:
         """Fused operation matches a routed PyTorch reference and all gradients."""
@@ -8220,40 +8448,40 @@ class DistMoeTwoRankTest(unittest.TestCase):
         torch.manual_seed(1000 + rank)
         case_a, case_b = routing(0), routing(1)
         # Identical global weights on both ranks; each rank prepares only its
-        # local shard for the fused call, and the reference uses all experts.
+        # local shard. Keep unpinned copies for Level 3 tolerance validation
+        # with realistic FP32 global scales, and pinned power-of-two copies for
+        # Level 2 bitwise validation against BF16 on the dequantized weights.
         torch.manual_seed(2027)
-        full_w13 = _pin_nvfp4_global_scales(
-            torch.randn(
-                num_experts,
-                2 * intermediate_dim,
-                hidden_dim,
-                device=device,
-                dtype=torch.bfloat16,
-            )
-            * (hidden_dim**-0.5)
-        )
-        full_w2 = _pin_nvfp4_global_scales(
-            torch.randn(
-                num_experts,
-                hidden_dim,
-                intermediate_dim,
-                device=device,
-                dtype=torch.bfloat16,
-            )
-            * (intermediate_dim**-0.5)
-        )
+        raw_full_w13 = torch.randn(
+            num_experts,
+            2 * intermediate_dim,
+            hidden_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ) * (hidden_dim**-0.5)
+        raw_full_w2 = torch.randn(
+            num_experts,
+            hidden_dim,
+            intermediate_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ) * (intermediate_dim**-0.5)
+        full_w13 = _pin_nvfp4_global_scales(raw_full_w13)
+        full_w2 = _pin_nvfp4_global_scales(raw_full_w2)
         local = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+        raw_local_w13 = raw_full_w13[local].contiguous()
+        raw_local_w2 = raw_full_w2[local].contiguous()
+        raw_prepared_w13 = dist_moe.prepare_block_scaled_weight(
+            raw_local_w13, policy, inference=True, fuse_swiglu=True
+        )
+        raw_prepared_w2 = dist_moe.prepare_block_scaled_weight(
+            raw_local_w2, policy, inference=True
+        )
         prepared_w13 = dist_moe.prepare_block_scaled_weight(
             full_w13[local].contiguous(), policy, inference=True, fuse_swiglu=True
         )
         prepared_w2 = dist_moe.prepare_block_scaled_weight(
             full_w2[local].contiguous(), policy, inference=True
-        )
-        reference_w13 = dist_moe.prepare_block_scaled_weight(
-            full_w13, policy, inference=True
-        )
-        reference_w2 = dist_moe.prepare_block_scaled_weight(
-            full_w2, policy, inference=True
         )
         config = dist_moe.Config(
             max_num_local_input_tokens=num_tokens,
@@ -8274,8 +8502,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
             config=dataclasses.replace(config, block_scaled=None),
             device=device,
         )
-        dequantized_w13 = _dequantize_prepared_nvfp4(reference_w13)[local]
-        dequantized_w2 = _dequantize_prepared_nvfp4(reference_w2)[local]
+        dequantized_w13 = _dequantize_prepared_nvfp4(prepared_w13)
+        dequantized_w2 = _dequantize_prepared_nvfp4(prepared_w2)
         try:
 
             def run(*inputs: torch.Tensor) -> torch.Tensor:
@@ -8295,6 +8523,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 launch = fused.call_args.kwargs
                 self.assertEqual(launch["world_size"], self.world_size)
                 self.assertEqual(launch["local_rank"], rank)
+                # Level 2: (weight_q -> W4A16 dist_moe) == (weight_q -> weight_dq -> BF16 dist_moe)
                 _assert_bitwise_equal(
                     eager_TD,
                     dist_moe.routed_experts(
@@ -8303,17 +8532,37 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
                 if rank == 1:
                     self.assertEqual(torch.count_nonzero(eager_TD[-1]).item(), 0)
-                _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
-                    policy.format, "fwd"
+                # Level 2 (unpinned) & Level 3 with arbitrary FP32 global scales.
+                _assert_not_all_power_of_two(raw_prepared_w13.global_scale_inv)
+                _assert_not_all_power_of_two(raw_prepared_w2.global_scale_inv)
+                raw_w4a16_TD = dist_moe.routed_experts(
+                    *case_a, raw_prepared_w13, raw_prepared_w2, context
+                )
+                raw_dq_TD = dist_moe.routed_experts(
+                    *case_a,
+                    _dequantize_prepared_nvfp4(raw_prepared_w13),
+                    _dequantize_prepared_nvfp4(raw_prepared_w2),
+                    bf16_context,
+                )
+                self.assertLess(
+                    _relative_l2(raw_w4a16_TD, raw_dq_TD), _W4A16_UNPINNED_DEQ_REL_L2
+                )
+                self.assertGreater(
+                    _cosine_similarity(raw_w4a16_TD, raw_dq_TD),
+                    _W4A16_UNPINNED_DEQ_COSINE,
                 )
                 dense_TD = dist_moe.routed_experts(
                     *case_a,
-                    full_w13[local].contiguous(),
-                    full_w2[local].contiguous(),
+                    raw_local_w13,
+                    raw_local_w2,
                     bf16_context,
                 )
-                self.assertLess(_relative_l2(eager_TD, dense_TD), relative_l2)
-                self.assertGreater(_cosine_similarity(eager_TD, dense_TD), cosine)
+                self.assertLess(
+                    _relative_l2(raw_w4a16_TD, dense_TD), _W4A16_ORIG_REL_L2
+                )
+                self.assertGreater(
+                    _cosine_similarity(raw_w4a16_TD, dense_TD), _W4A16_ORIG_COSINE
+                )
 
                 static_inputs = tuple(tensor.clone() for tensor in case_a)
                 run(*static_inputs)

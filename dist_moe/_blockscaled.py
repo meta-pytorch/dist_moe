@@ -602,8 +602,8 @@ class _ComputeDispatch:
             inference_mode: Whether the call omits backward state.
 
         Returns:
-            Whether dispatch uses packed row-quantized storage. W4A16 gathers
-            the native BF16 rows.
+            Whether dispatch uses packed row-quantized storage. Weight-only
+            modes keep native BF16 activations and gather BF16 rows.
         """
         return inference_mode and not self.blockscaled.weight_only
 
@@ -1590,8 +1590,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
         with record_function("moe_preprocess"):
             assert x_TD.ndim == 2
             dispatch_stride_bytes = None
-            # Inference dispatch is packed except for W4A16, whose BF16 rows go
-            # out with the routing IDs in one launch, as in training.
+            # Inference dispatch is packed except for weight-only modes, whose
+            # BF16 rows go out with the routing IDs in one launch, as in
+            # training.
             if blockscaled_dispatch:
                 copy_routing_and_dispatch(
                     x=None,
@@ -1639,9 +1640,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
             "_async_training_recv_capacity assumes "
             f"{dist_bs_gemm.DEFAULT_M_MULTIPLE_OF}"
         )
-        # The fused W4A16 kernel addresses every expert's rows at its exact
-        # prefix; routed-row padding would only add work. The planner keeps
-        # its scale-aligned multiple (an upper bound of the unpadded rows).
+        # Weight-only Mega addresses every expert's rows at its exact prefix;
+        # routed-row padding would only add work. The planner keeps its
+        # scale-aligned multiple (an upper bound of the unpadded rows).
         dispatch_m_multiple = 1 if blockscaled_cfg.weight_only else routing_m_multiple
         routing_world_size = dist.get_world_size(comm_group)
         local_expert_count = w13_compute_EFD.shape[0]
@@ -1690,6 +1691,10 @@ class _BlockScaledAutograd(torch.autograd.Function):
         )
         mega_counters = None
         if static_inference_storage and blockscaled_cfg.weight_only:
+            if blockscaled_cfg.format is not BlockScaledFormat.NVFP4:
+                raise ValueError(
+                    "weight_only Mega counters are currently supported for NVFP4 only"
+                )
             from .kernels.w4a16_mega import w4a16_mega_counters_view
 
             # W4A16 keeps its tile counters after its operands; routing zeroes
@@ -1808,6 +1813,11 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     )
                     blockscaled_forward_plan = forward_plan.blockscaled
                 if blockscaled_cfg.weight_only:
+                    if blockscaled_cfg.format is not BlockScaledFormat.NVFP4:
+                        raise ValueError(
+                            "weight_only Mega inference is currently supported "
+                            "for NVFP4 only"
+                        )
                     from .kernels.w4a16_mega import w4a16_mega_fprop
 
                     w4a16_mega_fprop(
@@ -4607,7 +4617,7 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
         raise ValueError("interleaved W13 requires the Mega inference pipeline")
     if policy.weight_only and not interleaved_fc13:
         raise ValueError(
-            "weight_only (W4A16) requires W13 prepared with fuse_swiglu=True"
+            "weight_only NVFP4 requires W13 prepared with fuse_swiglu=True"
         )
     source_w13_EFD = prepared_w13.source if prepared_w13 is not None else w13_weight
     source_w2_EDF = prepared_w2.source if prepared_w2 is not None else w2_weight

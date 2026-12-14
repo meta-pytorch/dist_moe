@@ -96,7 +96,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.format == "nvfp4" and not args.inference:
         parser.error("NVFP4 runs with --inference only")
     if args.weight_only and (args.format != "nvfp4" or args.pipeline != "mega"):
-        parser.error("--weight-only (W4A16) needs --pipeline mega --format nvfp4")
+        parser.error(
+            "--weight-only is currently supported only with --pipeline mega --format nvfp4"
+        )
     if args.layers > 1 and not args.inference:
         parser.error("--layers above one needs --inference")
     if args.inference and args.fake_ep_size is not None:

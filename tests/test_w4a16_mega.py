@@ -364,6 +364,7 @@ def test_w4a16_mega_matches_fp32_reference_with_any_global_scale(G, D, F, T, K) 
     a13 = (0.05 + torch.rand(G, generator=gen)).to(device)
     a2 = (0.05 + torch.rand(G, generator=gen)).to(device)
     assert not bool((torch.frexp(a13).mantissa == 0.5).any())
+    assert not bool((torch.frexp(a2).mantissa == 0.5).any())
 
     flat = ids.flatten()
     order = torch.argsort(flat, stable=True)
