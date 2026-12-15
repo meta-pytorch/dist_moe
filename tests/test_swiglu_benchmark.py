@@ -143,3 +143,17 @@ class SwigluBenchmarkTest(unittest.TestCase):
         torch.testing.assert_close(counts, torch.full_like(counts, 2))
         with self.assertRaisesRegex(ValueError, "divisible by expert count"):
             make_inputs(args, 0, 1, torch.device("cpu"), False)
+
+    def test_weight_only_trains_with_bf16_policy(self) -> None:
+        """W4A16 training keeps the training slots, scratch and WGRAD dtype."""
+        args = parse_args(["--pipeline", "mega", "--format", "nvfp4", "--weight-only"])
+        self.assertEqual(selected_activations(args), ("swiglu", "swiglu_clamped"))
+        for activation in selected_activations(args):
+            with self.subTest(activation=activation):
+                config = make_config(args, activation)
+                self.assertFalse(config.inference)
+                self.assertEqual(config.num_activation_slots, 1)
+                self.assertEqual(config.activation_slot_capacity_factor, 1.0)
+                self.assertEqual(config.wgrad_dtype, torch.bfloat16)
+                self.assertTrue(config.block_scaled.weight_only)
+                self.assertIs(config.block_scaled.format, FORMATS["nvfp4"])

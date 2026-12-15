@@ -315,12 +315,12 @@ def _reference_swiglu_clip_stats(
 def _pin_nvfp4_global_scales(w_EXY: torch.Tensor) -> torch.Tensor:
     """Set each expert's amax so its NVFP4 inverse global scale is a power of two.
 
-    NVFP4 preparation sets the global scale to ``2688 * reciprocal(amax)``,
-    which is exactly ``2**m`` at ``amax = 2688 * 2**-m``. Then W4A16 Mega's
-    FP32 scaling of the accumulator equals the BF16 kernels on the
-    dequantized weights, whose global scale is folded in exactly. Experts
-    cycle through three such amaxes, all above the random weights' magnitude,
-    so their scales differ.
+    Weight-only preparation sets the global scale to ``2688 / amax``, which is
+    exactly ``2**m`` at ``amax = 2688 * 2**-m``. Then W4A16 Mega's FP32
+    scaling of the accumulator equals the BF16 kernels on the dequantized
+    weights, whose global scale is folded in exactly. Experts cycle through
+    three such amaxes, all above the random weights' magnitude, so their
+    scales differ.
 
     Args:
         w_EXY: BF16 expert weights; every element below ``0.65625``.
@@ -337,6 +337,13 @@ def _pin_nvfp4_global_scales(w_EXY: torch.Tensor) -> torch.Tensor:
     assert bool((flat.abs().amax(dim=1).float() < amax_E).all())
     flat[:, 0] = amax_E.to(w_EXY.dtype)
     return w_EXY
+
+
+_WEIGHT_ONLY_NVFP4 = dist_moe.BlockScaledConfig(
+    format=dist_moe.BlockScaledFormat.NVFP4,
+    pipeline="mega",
+    weight_only=True,
+)
 
 
 def _deinterleave_w13_rows(rows_ENK: torch.Tensor) -> torch.Tensor:
@@ -1588,11 +1595,12 @@ class DistMoeConfigTest(unittest.TestCase):
             dist_moe.Config(hidden_dim=128, inference=True, **common)
 
     def test_weight_only_nvfp4_rejects_unsupported_modes(self) -> None:
-        """Admit W4A16 only as NVFP4 Mega plain-SwiGLU device-scratch inference.
+        """Reject W4A16 policies and inference configs the kernels lack.
 
         Each rejected combination would otherwise reach a kernel that does not
         implement it (staged or MXFP8 operands, tile overrides, other
-        activations, offset-backed VMM scratch, or training).
+        activations, offset-backed VMM scratch or other dimensions in the fused
+        inference kernel). Training runs the BF16 kernels, so it admits them.
         """
         kernel_config = dist_moe.BlockScaledKernelConfig(
             num_ctas=1,
@@ -1644,8 +1652,39 @@ class DistMoeConfigTest(unittest.TestCase):
                 vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=2.0),
                 **common,
             )
-        with self.assertRaisesRegex(ValueError, "inference-only"):
-            dist_moe.Config(**{**common, "num_activation_slots": 1})
+        training = {**common, "num_activation_slots": 1}
+        dist_moe.Config(activation="swiglu_clamped", **training)
+        dist_moe.Config(**{**training, "hidden_dim": 64, "intermediate_dim": 64})
+        dist_moe.Config(
+            vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=2.0), **training
+        )
+
+    def test_weight_only_nvfp4_training_plans_bf16_memory(self) -> None:
+        """Plan weight-only NVFP4 training exactly like BF16 training.
+
+        Training runs the BF16 kernels on fake-quantized weights, so its
+        activation slots and scratch must not take the block-scaled layouts.
+        """
+        common = {
+            "max_num_local_input_tokens": 512,
+            "hidden_dim": 2048,
+            "intermediate_dim": 768,
+            "top_k": 8,
+            "num_experts": 128,
+            "max_moe_layers_per_activation_slot": 4,
+            "num_activation_slots": 2,
+        }
+        policy = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4,
+            pipeline="mega",
+            weight_only=True,
+        )
+        self.assertEqual(
+            dist_moe.plan_memory(
+                dist_moe.Config(block_scaled=policy, **common), ep_size=4
+            ),
+            dist_moe.plan_memory(dist_moe.Config(**common), ep_size=4),
+        )
 
     def test_weight_only_nvfp4_plans_fused_kernel_storage(self) -> None:
         """Size static W4A16 scratch from the fused kernel's own carve-out.
@@ -3910,7 +3949,8 @@ class DistMoeKernelTest(unittest.TestCase):
                         context.reset()
 
     def test_training_cuda_graph_matches_eager_forward_and_backward(self) -> None:
-        """Match BF16 and MXFP8 graph outputs and gradients to eager execution."""
+        """Match BF16, MXFP8 and weight-only NVFP4 graph outputs and gradients to
+        eager execution."""
 
         def bind_run(
             context: dist_moe.Context,
@@ -3999,6 +4039,14 @@ class DistMoeKernelTest(unittest.TestCase):
                     format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
                     pipeline="staged",
                 ),
+                True,
+                torch.float32,
+                "swiglu",
+            ),
+            ("nvfp4_weight_only", _WEIGHT_ONLY_NVFP4, False, None, "swiglu"),
+            (
+                "nvfp4_weight_only_accumulate_fp32",
+                _WEIGHT_ONLY_NVFP4,
                 True,
                 torch.float32,
                 "swiglu",
@@ -5739,21 +5787,17 @@ class DistMoeKernelTest(unittest.TestCase):
                     )
 
     def test_w4a16_level1_weight_preparation_matches_reference(self) -> None:
-        """Level 1: ``weight_q`` equals ``weight_q_reference`` bit for bit.
+        """Level 1: ``weight_q`` equals the Four Over Six reference bit for bit.
 
-        Without Four Over Six (stacked PR), weight-only NVFP4 preparation
-        reuses the canonical NVFP4 quantizer unchanged for both canonical and
-        fused-SwiGLU layouts.
+        ``test_nvfp4_four_over_six.py`` verifies ``four_over_six_quantize`` and
+        ``four_over_six_qdq`` bitwise against a PyTorch transcription; here we
+        verify public ``prepare_block_scaled_weight`` stores those exact codes,
+        scales and global scales for canonical and fused-SwiGLU layouts.
         """
-        policy = dist_moe.BlockScaledConfig(
-            format=dist_moe.BlockScaledFormat.NVFP4,
-            pipeline="mega",
-            weight_only=True,
-        )
-        reference_policy = dist_moe.BlockScaledConfig(
-            format=dist_moe.BlockScaledFormat.NVFP4,
-            pipeline="mega",
-        )
+        from dist_moe._blockscaled_weight import _interleave_w13_rows
+        from dist_moe.kernels.nvfp4_four_over_six import four_over_six_quantize
+        from test_w4a16_mega import unblock_scale_bytes
+
         torch.manual_seed(43)
         w13_EFD = (
             torch.randn(4, 512, 256, device="cuda", dtype=torch.bfloat16) * 256**-0.5
@@ -5766,27 +5810,30 @@ class DistMoeKernelTest(unittest.TestCase):
             (w13_EFD, False),
             (w2_EDF, False),
         ):
+            G, N, K = weight.shape
             actual = dist_moe.prepare_block_scaled_weight(
-                weight, policy, inference=True, fuse_swiglu=fuse_swiglu
+                weight, _WEIGHT_ONLY_NVFP4, inference=True, fuse_swiglu=fuse_swiglu
             )
-            expected = dist_moe.prepare_block_scaled_weight(
-                weight, reference_policy, inference=True, fuse_swiglu=fuse_swiglu
+            codes, scale, encode, decode = four_over_six_quantize(weight)
+            if fuse_swiglu:
+                codes = _interleave_w13_rows(codes)
+                scale = _interleave_w13_rows(scale)
+            assert actual.fprop_scale is not None
+            assert actual.global_scale is not None
+            assert actual.global_scale_inv is not None
+            torch.testing.assert_close(
+                actual.fprop_data.view(torch.uint8), codes, rtol=0, atol=0
             )
-            for field_name in (
-                "fprop_data",
-                "fprop_scale",
-                "global_scale",
-                "global_scale_inv",
-            ):
-                actual_tensor = getattr(actual, field_name)
-                expected_tensor = getattr(expected, field_name)
-                assert actual_tensor is not None and expected_tensor is not None
-                torch.testing.assert_close(
-                    actual_tensor.view(torch.uint8),
-                    expected_tensor.view(torch.uint8),
-                    rtol=0,
-                    atol=0,
-                )
+            torch.testing.assert_close(
+                unblock_scale_bytes(
+                    actual.fprop_scale.view(torch.uint8), G, N, K // 16
+                ),
+                scale,
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(actual.global_scale, encode, rtol=0, atol=0)
+            torch.testing.assert_close(actual.global_scale_inv, decode, rtol=0, atol=0)
 
     def test_w4a16_level2_inference_matches_bf16_on_dequantized_weights(self) -> None:
         """Level 2: ``(weight_q -> W4A16 dist_moe)`` matches ``(weight_q -> weight_dq -> BF16 dist_moe)``.
@@ -5799,11 +5846,7 @@ class DistMoeKernelTest(unittest.TestCase):
         the single BF16-weight rounding bound (``relative_l2 < 1e-2``,
         ``cosine > 0.9999``).
         """
-        policy = dist_moe.BlockScaledConfig(
-            format=dist_moe.BlockScaledFormat.NVFP4,
-            pipeline="mega",
-            weight_only=True,
-        )
+        policy = _WEIGHT_ONLY_NVFP4
         tile_cases = (
             (8, 256, 256, 16),
             (48, 512, 256, 32),
@@ -5845,7 +5888,6 @@ class DistMoeKernelTest(unittest.TestCase):
                         )
                         _assert_bitwise_equal(w4_pin_TD, bf16_pin_dq_TD)
 
-                        # Unpinned weights carry arbitrary FP32 global scales.
                         raw_pw13 = dist_moe.prepare_block_scaled_weight(
                             raw_w13_EFD, policy, inference=True, fuse_swiglu=True
                         )
@@ -5882,11 +5924,7 @@ class DistMoeKernelTest(unittest.TestCase):
         scales through both public ``routed_experts`` paths at calibrated
         W4A16 tolerances (tighter than W4A4 NVFP4).
         """
-        policy = dist_moe.BlockScaledConfig(
-            format=dist_moe.BlockScaledFormat.NVFP4,
-            pipeline="mega",
-            weight_only=True,
-        )
+        policy = _WEIGHT_ONLY_NVFP4
         context, case_a, _case_b, raw_w13_EFD, raw_w2_EDF = self._create_case(
             num_tokens=48,
             hidden_dim=512,
@@ -5932,11 +5970,7 @@ class DistMoeKernelTest(unittest.TestCase):
         rejected before launch, and ``create_context`` rejects ``num_sms``
         above the device SM count.
         """
-        policy = dist_moe.BlockScaledConfig(
-            format=dist_moe.BlockScaledFormat.NVFP4,
-            pipeline="mega",
-            weight_only=True,
-        )
+        policy = _WEIGHT_ONLY_NVFP4
         context, case_a, case_b, raw_w13_EFD, raw_w2_EDF = self._create_case(
             block_scaled=policy
         )
@@ -6213,6 +6247,297 @@ class DistMoeKernelTest(unittest.TestCase):
                 f"{name} cosine similarity",
             )
         context.close()
+
+    def test_w4a16_training_matches_bf16_on_fake_quantized_weights(self) -> None:
+        """Weight-only NVFP4 training equals BF16 training on its QDQ weights.
+
+        A weight-only training context runs the BF16 kernels on
+        ``quantize_dequantize_weight`` of its weights and passes the weight
+        gradients straight through. With raw weights (fake-quantized per call)
+        and with weights prepared with ``inference=False``, the output and the
+        input, score and weight gradients equal a BF16 context's on the
+        fake-quantized weights bit for bit. Over two microbatches, in-place
+        WGRAD reaches the source weights exactly as BF16's reaches its own, so
+        no gradient goes missing or is counted twice. ``out=`` refills the
+        prepared storage in place, and inference-prepared weights are rejected.
+        """
+        bf16_context, case_a, case_b, w13_EFD, w2_EDF = self._create_case(
+            inference=False
+        )
+        fake_w13 = dist_moe.quantize_dequantize_weight(w13_EFD, _WEIGHT_ONLY_NVFP4)
+        fake_w2 = dist_moe.quantize_dequantize_weight(w2_EDF, _WEIGHT_ONLY_NVFP4)
+        accumulate = dist_moe.ExecutionOptions(inplace_wgrad_accum=True)
+
+        def run(
+            context: dist_moe.Context,
+            cases: tuple[tuple[torch.Tensor, ...], ...],
+            w13: torch.Tensor | dist_moe.PreparedWeight,
+            w2: torch.Tensor | dist_moe.PreparedWeight,
+            options: dist_moe.ExecutionOptions | None = None,
+        ) -> list[torch.Tensor]:
+            """Run forward and backward per case; return outputs and grads."""
+            results = []
+            for x_TD, ids_TK, scores_TK in cases:
+                x = x_TD.clone().requires_grad_()
+                scores = scores_TK.clone().requires_grad_()
+                context.reset()
+                output_TD = dist_moe.routed_experts(
+                    x, ids_TK, scores, w13, w2, context, options=options
+                )
+                output_TD.float().square().mean().backward()
+                results += [output_TD.detach(), x.grad, scores.grad]
+            return results
+
+        def leaves(*weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            """Return fresh weight leaves that need gradients."""
+            return tuple(w.detach().clone().requires_grad_() for w in weights)
+
+        def assert_all_bitwise_equal(
+            actual: list[torch.Tensor | None], expected: list[torch.Tensor | None]
+        ) -> None:
+            """Assert equal bits for every paired tensor."""
+            for value, reference in zip(actual, expected, strict=True):
+                assert value is not None and reference is not None
+                torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+        bf16_w13, bf16_w2 = leaves(fake_w13, fake_w2)
+        expected = run(bf16_context, (case_a,), bf16_w13, bf16_w2)
+        expected += [bf16_w13.grad, bf16_w2.grad]
+        bf16_w13, bf16_w2 = leaves(fake_w13, fake_w2)
+        expected_accumulated = run(
+            bf16_context, (case_a, case_b), bf16_w13, bf16_w2, accumulate
+        )
+        expected_accumulated += [bf16_w13.grad, bf16_w2.grad]
+        bf16_context.close()
+
+        context = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dataclasses.replace(
+                bf16_context.config, block_scaled=_WEIGHT_ONLY_NVFP4
+            ),
+        )
+        try:
+            w13, w2 = leaves(w13_EFD, w2_EDF)
+            actual = run(context, (case_a,), w13, w2)
+            assert_all_bitwise_equal([*actual, w13.grad, w2.grad], expected)
+
+            w13, w2 = leaves(w13_EFD, w2_EDF)
+            prepared_w13 = dist_moe.prepare_block_scaled_weight(w13, _WEIGHT_ONLY_NVFP4)
+            prepared_w2 = dist_moe.prepare_block_scaled_weight(w2, _WEIGHT_ONLY_NVFP4)
+            assert_all_bitwise_equal(
+                [prepared_w13.fprop_data, prepared_w2.fprop_data], [fake_w13, fake_w2]
+            )
+            actual = run(context, (case_a,), prepared_w13, prepared_w2)
+            assert_all_bitwise_equal([*actual, w13.grad, w2.grad], expected)
+
+            w13, w2 = leaves(w13_EFD, w2_EDF)
+            actual = run(context, (case_a, case_b), w13, w2, accumulate)
+            assert_all_bitwise_equal([*actual, w13.grad, w2.grad], expected_accumulated)
+
+            # Prepared weights with in-place WGRAD over two microbatches, with
+            # W13 passed through a flattened [E, 2, F, D] parameter view as
+            # framework callers do.
+            w13_4d, w2 = leaves(
+                w13_EFD.view(w13_EFD.shape[0], 2, -1, w13_EFD.shape[-1]), w2_EDF
+            )
+            prepared_w13_acc = dist_moe.prepare_block_scaled_weight(
+                w13_4d.flatten(1, 2), _WEIGHT_ONLY_NVFP4
+            )
+            prepared_w2_acc = dist_moe.prepare_block_scaled_weight(
+                w2, _WEIGHT_ONLY_NVFP4
+            )
+            actual = run(
+                context,
+                (case_a, case_b),
+                prepared_w13_acc,
+                prepared_w2_acc,
+                accumulate,
+            )
+            assert_all_bitwise_equal(
+                [*actual, w13_4d.grad.flatten(1, 2), w2.grad], expected_accumulated
+            )
+
+            new_w13 = torch.randn_like(w13_EFD) * w13_EFD.shape[-1] ** -0.5
+            refilled = dist_moe.prepare_block_scaled_weight(
+                new_w13, _WEIGHT_ONLY_NVFP4, out=prepared_w13
+            )
+            self.assertIs(refilled.fprop_data, prepared_w13.fprop_data)
+            self.assertIs(refilled.source, new_w13)
+            assert_all_bitwise_equal(
+                [refilled.fprop_data],
+                [dist_moe.quantize_dequantize_weight(new_w13, _WEIGHT_ONLY_NVFP4)],
+            )
+
+            inference_w13 = dist_moe.prepare_block_scaled_weight(
+                w13_EFD, _WEIGHT_ONLY_NVFP4, inference=True
+            )
+            inference_w2 = dist_moe.prepare_block_scaled_weight(
+                w2_EDF, _WEIGHT_ONLY_NVFP4, inference=True
+            )
+            with self.assertRaisesRegex(ValueError, "inference=False"):
+                dist_moe.routed_experts(*case_a, inference_w13, inference_w2, context)
+        finally:
+            context.close()
+
+    def test_w4a16_training_matches_reference(self) -> None:
+        """Weight-only NVFP4 training matches the PyTorch reference MoE.
+
+        The reference runs ``_reference_moe`` on the fake-quantized weights,
+        whose gradients are the straight-through weight gradients. Forward and
+        all gradients meet the BF16 kernels' tolerances against the same
+        reference (``test_single_rank_forward_and_backward_match_reference``).
+        """
+        context, case_a, _case_b, w13_EFD, w2_EDF = self._create_case(
+            inference=False, block_scaled=_WEIGHT_ONLY_NVFP4
+        )
+        try:
+            x_TD, ids_TK, scores_TK = case_a
+            inputs = [
+                tensor.clone().requires_grad_()
+                for tensor in (x_TD, scores_TK, w13_EFD, w2_EDF)
+            ]
+            reference_inputs = [
+                inputs[0].detach().clone().requires_grad_(),
+                inputs[1].detach().clone().requires_grad_(),
+                *(
+                    dist_moe.quantize_dequantize_weight(w, _WEIGHT_ONLY_NVFP4)
+                    .clone()
+                    .requires_grad_()
+                    for w in (w13_EFD, w2_EDF)
+                ),
+            ]
+            actual = dist_moe.routed_experts(
+                inputs[0], ids_TK, inputs[1], inputs[2], inputs[3], context
+            )
+            reference = _reference_moe(
+                reference_inputs[0],
+                ids_TK,
+                reference_inputs[1],
+                reference_inputs[2],
+                reference_inputs[3],
+            )
+            torch.testing.assert_close(actual, reference, rtol=2e-2, atol=2e-2)
+            self.assertLess(_relative_l2(actual, reference), 5e-3)
+            self.assertGreater(_cosine_similarity(actual, reference), 0.999)
+
+            grad = torch.randn_like(actual)
+            actual.backward(grad)
+            reference.backward(grad)
+            for name, tensor, reference_tensor in zip(
+                ("x", "topk_scores", "w13", "w2"), inputs, reference_inputs, strict=True
+            ):
+                actual_grad, expected_grad = tensor.grad, reference_tensor.grad
+                assert actual_grad is not None and expected_grad is not None
+                torch.testing.assert_close(
+                    actual_grad.float(),
+                    expected_grad.float(),
+                    rtol=3e-2,
+                    atol=3e-2,
+                    msg=lambda message, name=name: f"{name}: {message}",
+                )
+                self.assertLess(_relative_l2(actual_grad, expected_grad), 1e-2, name)
+                self.assertGreater(
+                    _cosine_similarity(actual_grad, expected_grad), 0.995, name
+                )
+        finally:
+            context.close()
+
+    def test_w4a16_training_matches_bf16_on_original_weights_and_inference(
+        self,
+    ) -> None:
+        """Level 3 training vs dense BF16, plus trainer-vs-generator forward parity.
+
+        On ordinary unpinned weights with arbitrary FP32 global scales:
+        1. W4A16 training forward and all gradients match BF16 training on the
+           original weights within calibrated W4A16 quantization tolerances.
+        2. W4A16 training forward (QDQ + BF16 kernels) agrees with W4A16 Mega
+           inference forward on the same weights within the single BF16
+           weight-rounding bound (``relative_l2 < 1e-2``, ``cosine > 0.9999``).
+        """
+        bf16_train, case_a, _case_b, raw_w13_EFD, raw_w2_EDF = self._create_case(
+            num_tokens=16, inference=False
+        )
+        w4_train = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dataclasses.replace(
+                bf16_train.config, block_scaled=_WEIGHT_ONLY_NVFP4
+            ),
+        )
+        w4_infer = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dataclasses.replace(
+                bf16_train.config,
+                block_scaled=_WEIGHT_ONLY_NVFP4,
+                inference=True,
+                num_activation_slots=0,
+                activation_slot_bytes=None,
+                activation_slot_capacity_factor=None,
+            ),
+        )
+        try:
+            x_TD, ids_TK, scores_TK = case_a
+            grad_out_TD = torch.randn_like(x_TD)
+
+            def run_train(
+                ctx: dist_moe.Context,
+            ) -> tuple[torch.Tensor, ...]:
+                ctx.reset()
+                x = x_TD.clone().requires_grad_()
+                scores = scores_TK.clone().requires_grad_()
+                w13 = raw_w13_EFD.clone().requires_grad_()
+                w2 = raw_w2_EDF.clone().requires_grad_()
+                out = dist_moe.routed_experts(x, ids_TK, scores, w13, w2, ctx)
+                out.backward(grad_out_TD)
+                assert (
+                    x.grad is not None
+                    and scores.grad is not None
+                    and w13.grad is not None
+                    and w2.grad is not None
+                )
+                return out.detach(), x.grad, scores.grad, w13.grad, w2.grad
+
+            w4_res = run_train(w4_train)
+            bf16_res = run_train(bf16_train)
+            for name, actual, expected in zip(
+                ("fwd", "dx", "dscores", "dw13", "dw2"),
+                w4_res,
+                bf16_res,
+                strict=True,
+            ):
+                with self.subTest(tensor=name):
+                    self.assertLess(_relative_l2(actual, expected), _W4A16_ORIG_REL_L2)
+                    self.assertGreater(
+                        _cosine_similarity(actual, expected), _W4A16_ORIG_COSINE
+                    )
+
+            with torch.no_grad():
+                prepared_w13 = dist_moe.prepare_block_scaled_weight(
+                    raw_w13_EFD,
+                    _WEIGHT_ONLY_NVFP4,
+                    inference=True,
+                    fuse_swiglu=True,
+                )
+                prepared_w2 = dist_moe.prepare_block_scaled_weight(
+                    raw_w2_EDF, _WEIGHT_ONLY_NVFP4, inference=True
+                )
+                _assert_not_all_power_of_two(prepared_w13.global_scale_inv)
+                _assert_not_all_power_of_two(prepared_w2.global_scale_inv)
+                gen_TD = dist_moe.routed_experts(
+                    *case_a, prepared_w13, prepared_w2, w4_infer
+                )
+                trn_TD = dist_moe.routed_experts(
+                    *case_a, raw_w13_EFD, raw_w2_EDF, w4_train
+                )
+                self.assertLess(
+                    _relative_l2(trn_TD, gen_TD), _W4A16_UNPINNED_DEQ_REL_L2
+                )
+                self.assertGreater(
+                    _cosine_similarity(trn_TD, gen_TD), _W4A16_UNPINNED_DEQ_COSINE
+                )
+        finally:
+            bf16_train.close()
+            w4_train.close()
+            w4_infer.close()
 
     def test_bf16_clamped_swiglu_matches_reference(self) -> None:
         """Clamped BF16 forward and backward match the PyTorch formula."""

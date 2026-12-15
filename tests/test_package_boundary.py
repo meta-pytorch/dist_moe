@@ -60,6 +60,7 @@ _EXPECTED_ROOT_EXPORTS = frozenset(
         "plan_memory",
         "prepare_bf16_block_major_weight",
         "prepare_block_scaled_weight",
+        "quantize_dequantize_weight",
         "routed_experts",
         "should_fuse_bf16_swiglu",
         "supports_fused_post_expert_rmsnorm",

@@ -93,8 +93,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.format = "mxfp8"
     if args.fast_math and args.format != "mxfp8":
         parser.error("--fast-math is an MXFP8-only option")
-    if args.format == "nvfp4" and not args.inference:
-        parser.error("NVFP4 runs with --inference only")
+    if args.format == "nvfp4" and not (args.inference or args.weight_only):
+        parser.error("NVFP4 trains only with --weight-only")
     if args.weight_only and (args.format != "nvfp4" or args.pipeline != "mega"):
         parser.error(
             "--weight-only is currently supported only with --pipeline mega --format nvfp4"
@@ -114,12 +114,12 @@ def selected_activations(args: argparse.Namespace) -> tuple[str, ...]:
 
     Returns:
         The requested activation, or for ``all`` every supported one:
-        block-scaled SiTU-GLU is MXFP8-only, and weight-only NVFP4 fuses
-        plain SwiGLU only.
+        block-scaled SiTU-GLU is MXFP8-only, and weight-only NVFP4
+        inference fuses plain SwiGLU only.
     """
     if args.activation != "all":
         return (args.activation,)
-    if args.weight_only:
+    if args.weight_only and args.inference:
         return ("swiglu",)
     if args.format == "nvfp4":
         return tuple(
