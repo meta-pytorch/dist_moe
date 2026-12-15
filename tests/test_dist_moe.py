@@ -5754,38 +5754,39 @@ class DistMoeKernelTest(unittest.TestCase):
             format=dist_moe.BlockScaledFormat.NVFP4,
             pipeline="mega",
         )
-        context, _case_a, _case_b, w13_EFD, w2_EDF = self._create_case(
-            block_scaled=policy
+        torch.manual_seed(43)
+        w13_EFD = (
+            torch.randn(4, 512, 256, device="cuda", dtype=torch.bfloat16) * 256**-0.5
         )
-        try:
-            for weight, fuse_swiglu in (
-                (w13_EFD, True),
-                (w13_EFD, False),
-                (w2_EDF, False),
+        w2_EDF = (
+            torch.randn(4, 256, 256, device="cuda", dtype=torch.bfloat16) * 256**-0.5
+        )
+        for weight, fuse_swiglu in (
+            (w13_EFD, True),
+            (w13_EFD, False),
+            (w2_EDF, False),
+        ):
+            actual = dist_moe.prepare_block_scaled_weight(
+                weight, policy, inference=True, fuse_swiglu=fuse_swiglu
+            )
+            expected = dist_moe.prepare_block_scaled_weight(
+                weight, reference_policy, inference=True, fuse_swiglu=fuse_swiglu
+            )
+            for field_name in (
+                "fprop_data",
+                "fprop_scale",
+                "global_scale",
+                "global_scale_inv",
             ):
-                actual = dist_moe.prepare_block_scaled_weight(
-                    weight, policy, inference=True, fuse_swiglu=fuse_swiglu
+                actual_tensor = getattr(actual, field_name)
+                expected_tensor = getattr(expected, field_name)
+                assert actual_tensor is not None and expected_tensor is not None
+                torch.testing.assert_close(
+                    actual_tensor.view(torch.uint8),
+                    expected_tensor.view(torch.uint8),
+                    rtol=0,
+                    atol=0,
                 )
-                expected = dist_moe.prepare_block_scaled_weight(
-                    weight, reference_policy, inference=True, fuse_swiglu=fuse_swiglu
-                )
-                for field_name in (
-                    "fprop_data",
-                    "fprop_scale",
-                    "global_scale",
-                    "global_scale_inv",
-                ):
-                    actual_tensor = getattr(actual, field_name)
-                    expected_tensor = getattr(expected, field_name)
-                    assert actual_tensor is not None and expected_tensor is not None
-                    torch.testing.assert_close(
-                        actual_tensor.view(torch.uint8),
-                        expected_tensor.view(torch.uint8),
-                        rtol=0,
-                        atol=0,
-                    )
-        finally:
-            context.close()
 
     def test_w4a16_level2_inference_matches_bf16_on_dequantized_weights(self) -> None:
         """Level 2: ``(weight_q -> W4A16 dist_moe)`` matches ``(weight_q -> weight_dq -> BF16 dist_moe)``.
@@ -5821,11 +5822,10 @@ class DistMoeKernelTest(unittest.TestCase):
                     intermediate_dim=intermediate_dim,
                     block_scaled=policy,
                 )
-                bf16_context = self._create_case(
-                    num_tokens=num_tokens,
-                    hidden_dim=hidden_dim,
-                    intermediate_dim=intermediate_dim,
-                )[0]
+                bf16_context = dist_moe.create_context(
+                    group=dist.group.WORLD,
+                    config=dataclasses.replace(context.config, block_scaled=None),
+                )
                 try:
                     with torch.no_grad():
                         pin_w13 = _pin_nvfp4_global_scales(raw_w13_EFD)
@@ -5893,9 +5893,10 @@ class DistMoeKernelTest(unittest.TestCase):
             intermediate_dim=256,
             block_scaled=policy,
         )
-        bf16_context = self._create_case(
-            num_tokens=48, hidden_dim=512, intermediate_dim=256
-        )[0]
+        bf16_context = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dataclasses.replace(context.config, block_scaled=None),
+        )
         try:
             with torch.no_grad():
                 prepared_w13 = dist_moe.prepare_block_scaled_weight(
@@ -5959,7 +5960,10 @@ class DistMoeKernelTest(unittest.TestCase):
             )
 
         prepared_w13, prepared_w2 = prepare(w13_EFD, w2_EDF)
-        bf16_context = self._create_case()[0]
+        bf16_context = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dataclasses.replace(context.config, block_scaled=None),
+        )
 
         def run(
             x_TD: torch.Tensor,
