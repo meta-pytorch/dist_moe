@@ -310,8 +310,8 @@ _FUSED_BLOCKSCALED_FORMAT_POLICIES: Mapping[
     {
         BlockScaledFormat.MXFP8_E4M3: _DEFAULT_FUSED_BLOCKSCALED_FORMAT_POLICY,
         BlockScaledFormat.NVFP4: _FusedBlockscaledFormatPolicy(
-            inference_only=True,
-            requires_prequantized_weights=True,
+            inference_only=False,
+            requires_prequantized_weights=False,
             requires_weight_global_scale=True,
             row_global_scale_element_size=4,
             input_dim_multiple=_NVFP4_DIM_MULTIPLE,
@@ -743,6 +743,20 @@ def _async_blockscaled_wgrad(
     Returns:
         Grouped expert-weight gradient.
     """
+    if cfg.format is BlockScaledFormat.NVFP4:
+        from ._nvfp4_training import wgrad
+
+        return wgrad(
+            activation_buffer,
+            activation_offsets,
+            split_sizes,
+            rows,
+            dy_dim,
+            x_dim,
+            out=dw,
+            accumulate=output_accum,
+            out_dtype=out_dtype or torch.bfloat16,
+        )
     dy_q, dy_scale = _async_blockscaled_col_quant_placeholder(
         activation_buffer,
         rows=rows,
@@ -820,6 +834,11 @@ def _prepare_blockscaled_weight_impl(
     Raises:
         ValueError: If the format requires caller-owned preparation.
     """
+    if cfg.format is BlockScaledFormat.NVFP4:
+        from ._nvfp4_training import prepare_weight
+
+        row, row_sf, col, col_sf, factors = prepare_weight(w)
+        return _BlockscaledWeight(w, row, row_sf, col, col_sf, factors)
     if cfg.policy.requires_prequantized_weights:
         raise ValueError(
             f"fused {cfg.format.value.upper()} requires pre-quantized weights "
@@ -1536,34 +1555,54 @@ class _BlockScaledAutograd(torch.autograd.Function):
         else:
             w13_compute_EFD = w13_weight
             w2_compute_EDF = w2_weight
-        w13_handle = _prepare_weight_handle(
-            w13_compute_EFD,
-            compute,
-            inference_mode=inference_mode,
-            prequantized=BlockscaledWeightSpec(
+        if (
+            blockscaled_cfg.format == BlockScaledFormat.NVFP4
+            and not inference_mode
+            and w13_q_fprop is None
+            and w2_q_fprop is None
+        ):
+            from ._nvfp4_training import prepare_weight_pair
+
+            w13_operands, w2_operands = prepare_weight_pair(
+                w13_compute_EFD, w2_compute_EDF
+            )
+            w13_handle = _WeightHandle(
                 w_native=w13_compute_EFD,
-                w_q_fprop=w13_q_fprop,
-                w_scale_fprop=w13_scale_fprop,
-                w_q_dgrad=w13_q_dgrad,
-                w_scale_dgrad=w13_scale_dgrad,
-                w_global_scale=w13_global_scale,
-                w_global_scale_inv=w13_global_scale_inv,
-            ),
-        )
-        w2_handle = _prepare_weight_handle(
-            w2_compute_EDF,
-            compute,
-            inference_mode=inference_mode,
-            prequantized=BlockscaledWeightSpec(
+                blockscaled=_BlockscaledWeight(w13_compute_EFD, *w13_operands),
+            )
+            w2_handle = _WeightHandle(
                 w_native=w2_compute_EDF,
-                w_q_fprop=w2_q_fprop,
-                w_scale_fprop=w2_scale_fprop,
-                w_q_dgrad=w2_q_dgrad,
-                w_scale_dgrad=w2_scale_dgrad,
-                w_global_scale=w2_global_scale,
-                w_global_scale_inv=w2_global_scale_inv,
-            ),
-        )
+                blockscaled=_BlockscaledWeight(w2_compute_EDF, *w2_operands),
+            )
+        else:
+            w13_handle = _prepare_weight_handle(
+                w13_compute_EFD,
+                compute,
+                inference_mode=inference_mode,
+                prequantized=BlockscaledWeightSpec(
+                    w_native=w13_compute_EFD,
+                    w_q_fprop=w13_q_fprop,
+                    w_scale_fprop=w13_scale_fprop,
+                    w_q_dgrad=w13_q_dgrad,
+                    w_scale_dgrad=w13_scale_dgrad,
+                    w_global_scale=w13_global_scale,
+                    w_global_scale_inv=w13_global_scale_inv,
+                ),
+            )
+            w2_handle = _prepare_weight_handle(
+                w2_compute_EDF,
+                compute,
+                inference_mode=inference_mode,
+                prequantized=BlockscaledWeightSpec(
+                    w_native=w2_compute_EDF,
+                    w_q_fprop=w2_q_fprop,
+                    w_scale_fprop=w2_scale_fprop,
+                    w_q_dgrad=w2_q_dgrad,
+                    w_scale_dgrad=w2_scale_dgrad,
+                    w_global_scale=w2_global_scale,
+                    w_global_scale_inv=w2_global_scale_inv,
+                ),
+            )
 
         # 2. Publish local routing and dispatch payloads before constructing
         # peer pointers. The following barrier is the visibility boundary.
@@ -1889,6 +1928,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     combine_result = (
                         dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
                             h1_M2F=h1_placeholder,
+                            nvfp4_training=not inference_mode,
                             w=w2_handle.blockscaled.w_q_fprop,
                             w_scale=w2_handle.blockscaled.w_scale_fprop,
                             num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
@@ -2301,6 +2341,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     # Training also emits the column-quantized WGRAD operand.
                     recomputed_combine = dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
                         h1_M2F=h1_placeholder,
+                        nvfp4_training=True,
                         w=w2_handle.blockscaled.w_q_fprop,
                         w_scale=w2_handle.blockscaled.w_scale_fprop,
                         num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
@@ -2438,6 +2479,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 else:
                     dist_blockscaled_grouped_gemm_dgrad_dispatch(
                         dy=grad_h3,
+                        w_global_scale_inv=w2_handle.blockscaled.w_global_scale_inv,
                         w=w2_handle.blockscaled.w_q_dgrad,
                         w_scale_dgrad=w2_handle.blockscaled.w_scale_dgrad,
                         num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
@@ -2560,6 +2602,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine(
                             grad_h2_MF=grad_h2_placeholder,
                             h1_M2F=h1_placeholder,
+                            w_global_scale_inv=w13_handle.blockscaled.w_global_scale_inv,
                             w=w13_handle.blockscaled.w_q_dgrad,
                             w_scale_dgrad=w13_handle.blockscaled.w_scale_dgrad,
                             num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
@@ -2675,9 +2718,10 @@ def _validate_fused_blockscaled_mode(
         raise ValueError(
             f"async {format_name} requires an inference-mode activation buffer"
         )
-    if cfg.policy.requires_prequantized_weights and (
-        not w13.is_prequantized or not w2.is_prequantized
-    ):
+    if (
+        cfg.policy.requires_prequantized_weights
+        or (cfg.format is BlockScaledFormat.NVFP4 and inference_mode)
+    ) and (not w13.is_prequantized or not w2.is_prequantized):
         raise ValueError(f"fused {format_name} requires pre-quantized weights")
     if not cfg.policy.supports_dims(hidden_dim, intermediate_dim):
         raise NotImplementedError(
@@ -3147,6 +3191,21 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             out.dgrad_scale.copy_(dgrad_scale)
         return out._with_source(weight)
     if kernel_format == BlockScaledFormat.NVFP4:
+        if not inference:
+            from ._nvfp4_training import prepare_weight
+
+            with torch.no_grad():
+                row, row_sf, col, col_sf, factor = prepare_weight(weight)
+            return PreparedWeight._create(
+                source=weight,
+                format=config.format,
+                fprop_data=row,
+                fprop_scale=row_sf,
+                dgrad_data=col,
+                dgrad_scale=col_sf,
+                global_scale=torch.reciprocal(factor),
+                global_scale_inv=factor,
+            )
         if weight.ndim != 3:
             raise ValueError("NVFP4 weight preparation requires grouped 3D weights")
         with torch.no_grad():
@@ -3276,7 +3335,12 @@ def _fake_weight_state(
     scale_dgrad = weight.new_empty(
         (groups * cols, rows // vector_size), dtype=scale_dtype
     )
-    return q_fprop, scale_fprop, q_dgrad, scale_dgrad, _empty_private_state(weight)
+    global_factor = (
+        weight.new_empty((groups,), dtype=torch.float32)
+        if format is BlockScaledFormat.NVFP4
+        else _empty_private_state(weight)
+    )
+    return q_fprop, scale_fprop, q_dgrad, scale_dgrad, global_factor
 
 
 def _blockscaled_compute_config(
@@ -4145,6 +4209,7 @@ def _block_scaled_setup_context(
     output: tuple[torch.Tensor, list[torch.Tensor]],
     *,
     mark_state_non_differentiable: bool = True,
+    logical_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Save resolved private state for the registered autograd formula.
 
@@ -4152,6 +4217,7 @@ def _block_scaled_setup_context(
         ctx: Custom-op autograd context.
         inputs: Positional inputs passed to the forward operation.
         output: Forward output and its private fixed-shape state.
+        logical_weights: Gradient owners when forward receives packed weight data.
         mark_state_non_differentiable: Whether ``state`` is emitted by the
             current autograd boundary and should be marked.
     """
@@ -4185,6 +4251,8 @@ def _block_scaled_setup_context(
         prepared,
         state[_BACKWARD_WEIGHT_STATE],
     )
+    if logical_weights is not None:
+        w13_EFD, w2_EDF = logical_weights
     ctx.context_id = context_id
     ctx.rmsnorm_enabled = rmsnorm_enabled
     ctx.rmsnorm_eps = rmsnorm_eps
@@ -4466,9 +4534,8 @@ class _RegisteredBlockScaledAutograd(torch.autograd.Function):
             forward_args,
             output,
             mark_state_non_differentiable=False,
+            logical_weights=(w13_EFD, w2_EDF),
         )
-        # Prepared FP8 storage must not replace the logical BF16 WGRAD dtype.
-        ctx.wgrad_output_dtype = w13_EFD.dtype
         ctx.inplace_wgrad_accum = options.inplace_wgrad_accum
         if options.inplace_wgrad_accum:
             wgrad_parameter_owners = options.wgrad_parameter_owners

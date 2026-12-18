@@ -31,7 +31,7 @@ graph-stable PyTorch operations needed to execute routed experts.
 | --- | --- | :---: | :---: |
 | BF16 | Standard | Yes | Yes |
 | MXFP8 E4M3 | Staged or Mega | Yes | Yes |
-| NVFP4 | Staged or Mega | No | Yes |
+| NVFP4 | Staged or Mega inference; staged training prototype | Prototype | Yes |
 
 All supported modes work with non-strict `make_fx`, CUDA graphs, and optional
 VMM host-backed scratch. Training modes include forward and backward.
@@ -45,7 +45,7 @@ into standard `parameter.grad` buffers.
 <summary>Not supported in this release</summary>
 
 Full `torch.compile`, strict export, TLX or hierarchical execution,
-synchronous block-scaled backends, MXFP8 E5M2, MXFP4, A8W4, NVFP4 training,
+synchronous block-scaled backends, MXFP8 E5M2, MXFP4, A8W4, NVFP4 Mega training,
 expert borrowing, activation rings, and communication quantization.
 
 </details>
@@ -356,7 +356,12 @@ including NVFP4, do not support SiTU-GLU.
 
 ### NVFP4
 
-NVFP4 is inference-only. It requires `Config(inference=True)`, zero activation
+NVFP4 has a staged training prototype using the TorchAO numerical recipe.
+See [NVFP4 training](docs/nvfp4_execution.md#training-prototype) for its scope,
+extra preparation passes, and validation limitations. It has no TorchAO runtime
+dependency. Full compiler support, VMM training, and Mega training are not enabled.
+
+NVFP4 inference requires `Config(inference=True)`, zero activation
 slots, and prepared weights. The complete
 [NVFP4 inference example](examples/block_scaled_inference.py) runs with:
 
@@ -787,7 +792,7 @@ device capacity may use host backing. See [VMM host-backed scratch](docs/vmm.md)
 | [`dist_moe.Context`](docs/bf16_execution.md) / [`dist_moe.create_context`](docs/bf16_execution.md) | Reusable distributed runtime state and collective factory |
 | [`dist_moe.PreparedWeight`](docs/mxfp8_execution.md) / [`dist_moe.prepare_block_scaled_weight`](docs/mxfp8_execution.md) | Caller-owned block-scaled weight storage and preparation |
 | [`dist_moe.PreparedBf16Weight`](docs/bf16_kernel_design.md#block-major-weights) / [`dist_moe.prepare_bf16_block_major_weight`](docs/bf16_kernel_design.md#block-major-weights) | Caller-owned block-major BF16 inference weight and preparation |
-| [`dist_moe.routed_experts`](docs/bf16_execution.md) | BF16/MXFP8 training or BF16/MXFP8/NVFP4 inference |
+| [`dist_moe.routed_experts`](docs/bf16_execution.md) | BF16/MXFP8 training, staged NVFP4 training prototype, or BF16/MXFP8/NVFP4 inference |
 | [`dist_moe.should_fuse_bf16_swiglu`](docs/bf16_kernel_design.md#interleaved-w13) | Whether BF16 inference should interleave W13 for the fused SwiGLU epilogue |
 | [`dist_moe.supports_fused_post_expert_rmsnorm`](docs/postprocess.md) | Query fused RMSNorm shape/dtype support |
 

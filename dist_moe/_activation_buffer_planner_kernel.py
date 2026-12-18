@@ -151,6 +151,7 @@ def _tl_col_quant_sizes(
     operand_values_per_storage_element: tl.constexpr,
     scale_element_size: tl.constexpr,
     sf_vec_size: tl.constexpr,
+    row_global_scale_element_size: tl.constexpr,
 ):
     rows = rows.to(tl.int64)
     packed_rows = (
@@ -158,7 +159,9 @@ def _tl_col_quant_sizes(
     ) // operand_values_per_storage_element
     q_size = _tl_align(dim * packed_rows * operand_element_size)
     scale_rows = (rows + sf_vec_size - 1) // sf_vec_size
-    scale_size = _tl_align(dim * scale_rows * scale_element_size)
+    scale_size = _tl_align(
+        dim * scale_rows * scale_element_size + rows * row_global_scale_element_size
+    )
     return q_size, scale_size
 
 
@@ -239,6 +242,7 @@ def _tl_blockscaled_no_recompute_alloc_per_rank(
             operand_values_per_storage_element,
             scale_element_size,
             sf_vec_size,
+            row_global_scale_element_size,
         )
         (
             h2_per_rank_q_size,
@@ -250,6 +254,7 @@ def _tl_blockscaled_no_recompute_alloc_per_rank(
             operand_values_per_storage_element,
             scale_element_size,
             sf_vec_size,
+            row_global_scale_element_size,
         )
     h1_per_rank_size = _tl_align(rank_counts * 2 * intermediate_dim * element_size)
     return _tl_blockscaled_no_recompute_alloc_size(
@@ -403,6 +408,7 @@ def _triton_get_blockscaled_forward_plan(
         operand_values_per_storage_element,
         scale_element_size,
         sf_vec_size,
+        row_global_scale_element_size,
     )
     h2_col_q_size, h2_col_scale_size = _tl_col_quant_sizes(
         rows,
@@ -411,6 +417,7 @@ def _triton_get_blockscaled_forward_plan(
         operand_values_per_storage_element,
         scale_element_size,
         sf_vec_size,
+        row_global_scale_element_size,
     )
     x_row_size = x_row_q_size + x_row_scale_size
     h2_row_size = h2_row_q_size + h2_row_scale_size
@@ -783,6 +790,7 @@ def _triton_get_blockscaled_backward_plan(
         operand_values_per_storage_element,
         scale_element_size,
         sf_vec_size,
+        row_global_scale_element_size,
     )
     h2_col_q_size, h2_col_scale_size = _tl_col_quant_sizes(
         rows,
@@ -791,6 +799,7 @@ def _triton_get_blockscaled_backward_plan(
         operand_values_per_storage_element,
         scale_element_size,
         sf_vec_size,
+        row_global_scale_element_size,
     )
     dxy_col_q_size, dxy_col_scale_size = _tl_col_quant_sizes(
         rows,
@@ -799,6 +808,7 @@ def _triton_get_blockscaled_backward_plan(
         operand_values_per_storage_element,
         scale_element_size,
         sf_vec_size,
+        row_global_scale_element_size,
     )
     h1_size = _tl_align(rows * 2 * intermediate_dim * element_size)
     grad_h2_size = _tl_align(rows * intermediate_dim * element_size)

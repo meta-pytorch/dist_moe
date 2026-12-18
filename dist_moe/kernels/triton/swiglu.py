@@ -139,8 +139,9 @@ def _triton_swiglu_fwd(  # noqa: C901
     block (D_TILES > 1).
 
     Supports both regular mode (ptr_x, ptr_y, ptr_z) and activation_buffer mode.
-    When activation_buffer_ptr is not None, uses activation_buffer mode with pointer chasing.
-    In activation_buffer mode, xy_offset_ptr and z_offset_ptr contain explicit byte offsets.
+    When activation_buffer_ptr is not None, xy_offset_ptr selects the input
+    with an explicit byte offset. A non-null z_offset_ptr also selects an arena
+    output; otherwise ptr_z is an ordinary output tensor bounded by T.
     """
     pdl_wait_then_release(PDL)
     # Load conditional execution value (check happens after pointer setup)
@@ -156,7 +157,7 @@ def _triton_swiglu_fwd(  # noqa: C901
         active_T = tl.load(num_recv_tokens_ptr, eviction_policy="evict_last").to(
             tl.int64
         )
-        if activation_buffer_ptr is None:
+        if activation_buffer_ptr is None or z_offset_ptr is None:
             T = tl.minimum(T, active_T)
         else:
             T = active_T
@@ -166,10 +167,8 @@ def _triton_swiglu_fwd(  # noqa: C901
         xy_data_offset = tl.load(xy_offset_ptr, eviction_policy="evict_last").to(
             tl.int64
         )
-        z_data_offset = tl.load(z_offset_ptr, eviction_policy="evict_last").to(tl.int64)
         # Compute typed pointers from byte offsets
         ptr_xy_raw = (activation_buffer_ptr + xy_data_offset).to(tl.pointer_type(DTYPE))
-        ptr_z_raw = (activation_buffer_ptr + z_data_offset).to(tl.pointer_type(DTYPE))
 
         # Apply tl.multiple_of to attach MEMORY_ALIGNMENT-byte alignment metadata to pointers
         # This enables vectorized memory operations
@@ -177,12 +176,18 @@ def _triton_swiglu_fwd(  # noqa: C901
             DTYPE.primitive_bitwidth // 8
         )
         ptr_xy = tl.multiple_of(ptr_xy_raw, align)
-        ptr_z_ab = tl.multiple_of(ptr_z_raw, align)
 
         # For activation_buffer mode, xy is (T, 2*D) and we split into x and y
         ptr_x = ptr_xy
         ptr_y = ptr_xy + D  # Offset by D elements for y
-        ptr_z = ptr_z_ab
+        if z_offset_ptr is not None:
+            z_data_offset = tl.load(z_offset_ptr, eviction_policy="evict_last").to(
+                tl.int64
+            )
+            ptr_z_raw = (activation_buffer_ptr + z_data_offset).to(
+                tl.pointer_type(DTYPE)
+            )
+            ptr_z = tl.multiple_of(ptr_z_raw, align)
         # stride_x_t, stride_y_t, stride_z_t are passed from host
 
     # Get the program ID
@@ -316,6 +321,7 @@ def swiglu_fwd(
     z: torch.Tensor | None = None,
     *,
     activation_buffer: torch.Tensor | None = None,
+    output_in_activation_buffer: bool = True,
     num_recv_tokens: torch.Tensor | None = None,
     feature_dim: int | None = None,
     dtype: torch.dtype | None = None,
@@ -344,9 +350,13 @@ def swiglu_fwd(
            Not used when activation_buffer is provided.
         z: optional output tensor of shape (T, D). If None in default mode, allocated with torch.empty.
            When activation_buffer is provided, z is REQUIRED and must be a byte offset tensor of
-           shape [1], dtype int64, pointing to the output location in activation_buffer (z_offset).
+           shape [1], dtype int64, pointing to the output location in activation_buffer (z_offset),
+           unless output_in_activation_buffer=False, which requires a regular output tensor.
         activation_buffer: Optional persistent buffer for reading input and writing output.
             When provided, input is read from x (xy_offset) and output is written to z (z_offset).
+        output_in_activation_buffer: With activation_buffer, whether the output
+            argument is a device byte offset (default). If False, supply a contiguous
+            output tensor; only inputs use the buffer. Its row capacity bounds writes.
         num_recv_tokens: Optional CUDA tensor containing the active row count.
             Shape: [1], dtype: torch.int32. The output keeps its capacity shape;
             rows at and beyond the bound retain caller-provided contents or are
@@ -380,7 +390,7 @@ def swiglu_fwd(
             are never computed, so it must not be smaller than the row count.
 
     Returns:
-        z: output tensor of shape (T, D), or z (z_offset) when activation_buffer is used.
+        z: The supplied output tensor or device byte offset, according to output mode.
     """
     situ_glu, situ_glu_gate_beta, situ_glu_up_beta = canonical_situ_glu(
         situ_glu, situ_glu_gate_beta, situ_glu_up_beta
@@ -442,9 +452,14 @@ def swiglu_fwd(
         )
         # Check z is an offset tensor (z_offset)
         assert z is not None, "z (z_offset) required when activation_buffer is provided"
-        assert z.shape == (1,) and z.dtype == torch.int64, (
-            f"z must be shape [1] and dtype int64 when activation_buffer is provided, got shape={z.shape}, dtype={z.dtype}"
-        )
+        if output_in_activation_buffer:
+            assert z.shape == (1,) and z.dtype == torch.int64, (
+                f"z must be shape [1] and dtype int64 when activation_buffer is provided, got shape={z.shape}, dtype={z.dtype}"
+            )
+        else:
+            assert z.ndim == 2 and z.shape[1] == feature_dim
+            assert z.dtype == dtype and z.device == activation_buffer.device
+            assert z.is_contiguous()
         assert num_recv_tokens is not None, "num_recv_tokens required"
         # Check feature_dim
         assert feature_dim is not None, (
@@ -456,13 +471,13 @@ def swiglu_fwd(
         # x is the input offset tensor (xy_offset)
         xy_offset = x
         # z is the output offset tensor (z_offset)
-        z_offset = z
+        z_offset = z if output_in_activation_buffer else None
 
         # Calculate strides for activation_buffer mode: xy is (T, 2*D), z is (T, D)
         stride_xy_t = feature_dim * 2
         stride_z_t = feature_dim
         D = feature_dim
-        T = 0  # Not used in activation_buffer mode, T comes from device tensor
+        T = 0 if output_in_activation_buffer else z.shape[0]
 
         # Single kernel launch for activation_buffer mode
         BLOCK_T, BLOCK_D, num_warps, d_tiles = _swiglu_fwd_tile(D)
@@ -476,7 +491,7 @@ def swiglu_fwd(
             stride_x_t=stride_xy_t,
             ptr_y=xy_offset,
             stride_y_t=stride_xy_t,
-            ptr_z=z_offset,
+            ptr_z=z,
             stride_z_t=stride_z_t,
             activation_buffer_ptr=activation_buffer,
             xy_offset_ptr=xy_offset,
@@ -504,7 +519,7 @@ def swiglu_fwd(
             **pdl_launch_kwargs(),
         )
 
-        return z_offset
+        return z
     else:
         # Regular mode with separate x and y tensors
         dtype_x = x.dtype
@@ -579,6 +594,59 @@ def swiglu_fwd(
         return z
 
 
+@triton.jit
+def _apply_swiglu_bwd(
+    x,
+    y,
+    dz,
+    FAST_MATH: tl.constexpr,
+    CLAMPED: tl.constexpr,
+    ALPHA: tl.constexpr,
+    LIMIT: tl.constexpr,
+    SITU_GLU: tl.constexpr,
+    SITU_GLU_GATE_BETA: tl.constexpr,
+    SITU_GLU_UP_BETA: tl.constexpr,
+):
+    """Apply the selected SwiGLU-family backward arithmetic in fp32."""
+    if CLAMPED:
+        # Grad is zeroed where the PRE-clamp value is on the saturating
+        # side of the bound. The explicit backward contract keeps the
+        # grad at exactly +/-LIMIT and saturates only outside the bounds.
+        g = tl.minimum(x, LIMIT)
+        u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
+        s = sigmoid(ALPHA * g, FAST_MATH=FAST_MATH)
+        silu = g * s
+        d_silu = s + ALPHA * g * s * (1.0 - s)
+
+        dx = dz * (u + 1.0) * d_silu
+        dx = tl.where(x > LIMIT, 0.0, dx)
+
+        dy = dz * silu
+        dy = tl.where((y > LIMIT) | (y < -LIMIT), 0.0, dy)
+    elif SITU_GLU:
+        dx, gate, tanh_up = _situ_glu_bwd_gate(
+            x,
+            y,
+            dz,
+            SITU_GLU_GATE_BETA=SITU_GLU_GATE_BETA,
+            SITU_GLU_UP_BETA=SITU_GLU_UP_BETA,
+            FAST_MATH=FAST_MATH,
+        )
+        dy = _situ_glu_bwd_up(dz, gate, tanh_up)
+    else:
+        # Compute sigmoid(x) once and reuse
+        sigmoid_x = sigmoid(x, FAST_MATH=FAST_MATH)
+
+        # Compute gradient with respect to x using chain rule
+        # d/dx[x * sigmoid(x) * y] = y * sigmoid(x) * (1 + x - x * sigmoid(x))
+        dx = dz * y * sigmoid_x * (1 + x - x * sigmoid_x)
+
+        # Compute gradient with respect to y
+        # d/dy[x * sigmoid(x) * y] = x * sigmoid(x)
+        dy = dz * x * sigmoid_x
+    return dx, dy
+
+
 @triton.jit(
     do_not_specialize=["T"],
     repr=make_dtype_repr(
@@ -627,14 +695,16 @@ def _triton_swiglu_bwd(
 
     Supports both regular mode and activation_buffer mode.
     When activation_buffer_ptr is not None, uses activation_buffer mode with pointer chasing.
-    In activation_buffer mode, xy_offset_ptr and dxy_offset_ptr contain explicit byte offsets.
-    dz_offset_ptr is optional - if provided, dz is also loaded from activation_buffer.
+    In activation_buffer mode, xy_offset_ptr selects saved inputs by byte offset.
+    A non-null dxy_offset_ptr also selects arena outputs; otherwise ptr_dx/ptr_dy
+    are ordinary output tensors bounded by T. dz_offset_ptr is optional - if
+    provided, dz is also loaded from activation_buffer.
     """
     if num_recv_tokens_ptr is not None:
         active_T = tl.load(num_recv_tokens_ptr, eviction_policy="evict_last").to(
             tl.int64
         )
-        if activation_buffer_ptr is None:
+        if activation_buffer_ptr is None or dxy_offset_ptr is None:
             T = tl.minimum(T, active_T)
         else:
             T = active_T
@@ -644,14 +714,8 @@ def _triton_swiglu_bwd(
         xy_data_offset = tl.load(xy_offset_ptr, eviction_policy="evict_last").to(
             tl.int64
         )
-        dxy_data_offset = tl.load(dxy_offset_ptr, eviction_policy="evict_last").to(
-            tl.int64
-        )
         # Compute typed pointers from byte offsets
         ptr_xy_raw = (activation_buffer_ptr + xy_data_offset).to(tl.pointer_type(DTYPE))
-        ptr_dxy_raw = (activation_buffer_ptr + dxy_data_offset).to(
-            tl.pointer_type(DTYPE)
-        )
 
         # Apply tl.multiple_of to attach MEMORY_ALIGNMENT-byte alignment metadata to pointers
         # This enables vectorized memory operations
@@ -659,7 +723,6 @@ def _triton_swiglu_bwd(
             DTYPE.primitive_bitwidth // 8
         )
         ptr_xy = tl.multiple_of(ptr_xy_raw, align)
-        ptr_dxy = tl.multiple_of(ptr_dxy_raw, align)
 
         # Handle dz offset if provided (full activation_buffer mode)
         if dz_offset_ptr is not None:
@@ -674,8 +737,16 @@ def _triton_swiglu_bwd(
         # For activation_buffer mode, xy and dxy are (T, 2*D)
         ptr_x = ptr_xy
         ptr_y = ptr_xy + D  # Offset by D elements for y
-        ptr_dx = ptr_dxy
-        ptr_dy = ptr_dxy + D  # Offset by D elements for dy
+        if dxy_offset_ptr is not None:
+            dxy_data_offset = tl.load(dxy_offset_ptr, eviction_policy="evict_last").to(
+                tl.int64
+            )
+            ptr_dxy_raw = (activation_buffer_ptr + dxy_data_offset).to(
+                tl.pointer_type(DTYPE)
+            )
+            ptr_dxy = tl.multiple_of(ptr_dxy_raw, align)
+            ptr_dx = ptr_dxy
+            ptr_dy = ptr_dxy + D  # Offset by D elements for dy
         # stride_x_t, stride_y_t, stride_dx_t, stride_dy_t are passed from host
 
     # Get the program ID
@@ -714,48 +785,20 @@ def _triton_swiglu_bwd(
                 ptr_dz + t[:, None] * stride_dz_t + d[None, :], mask=mask, other=0.0
             ).to(tl.float32)
 
-            if CLAMPED:
-                # Grad is zeroed where the PRE-clamp value is on the saturating
-                # side of the bound. The explicit backward contract keeps the
-                # grad at exactly +/-LIMIT and saturates only outside the bounds.
-                g = tl.minimum(x, LIMIT)
-                u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
-                s = sigmoid(ALPHA * g, FAST_MATH=FAST_MATH)
-                silu = g * s
-                d_silu = s + ALPHA * g * s * (1.0 - s)
-
-                dx = dz * (u + 1.0) * d_silu
-                dx = tl.where(x > LIMIT, 0.0, dx)
-                tl.store(ptr_dx + t[:, None] * stride_dx_t + d[None, :], dx, mask=mask)
-
-                dy = dz * silu
-                dy = tl.where((y > LIMIT) | (y < -LIMIT), 0.0, dy)
-                tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
-            elif SITU_GLU:
-                dx, gate, tanh_up = _situ_glu_bwd_gate(
-                    x,
-                    y,
-                    dz,
-                    SITU_GLU_GATE_BETA=SITU_GLU_GATE_BETA,
-                    SITU_GLU_UP_BETA=SITU_GLU_UP_BETA,
-                    FAST_MATH=FAST_MATH,
-                )
-                tl.store(ptr_dx + t[:, None] * stride_dx_t + d[None, :], dx, mask=mask)
-                dy = _situ_glu_bwd_up(dz, gate, tanh_up)
-                tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
-            else:
-                # Compute sigmoid(x) once and reuse
-                sigmoid_x = sigmoid(x, FAST_MATH=FAST_MATH)
-
-                # Compute gradient with respect to x using chain rule
-                # d/dx[x * sigmoid(x) * y] = y * sigmoid(x) * (1 + x - x * sigmoid(x))
-                dx = dz * y * sigmoid_x * (1 + x - x * sigmoid_x)
-                tl.store(ptr_dx + t[:, None] * stride_dx_t + d[None, :], dx, mask=mask)
-
-                # Compute gradient with respect to y
-                # d/dy[x * sigmoid(x) * y] = x * sigmoid(x)
-                dy = dz * x * sigmoid_x
-                tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
+            dx, dy = _apply_swiglu_bwd(
+                x,
+                y,
+                dz,
+                FAST_MATH,
+                CLAMPED,
+                ALPHA,
+                LIMIT,
+                SITU_GLU,
+                SITU_GLU_GATE_BETA,
+                SITU_GLU_UP_BETA,
+            )
+            tl.store(ptr_dx + t[:, None] * stride_dx_t + d[None, :], dx, mask=mask)
+            tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
 
 
 def swiglu_bwd(
@@ -765,6 +808,7 @@ def swiglu_bwd(
     dxy: torch.Tensor | None = None,
     *,
     activation_buffer: torch.Tensor | None = None,
+    output_in_activation_buffer: bool = True,
     num_recv_tokens: torch.Tensor | None = None,
     feature_dim: int | None = None,
     dtype: torch.dtype | None = None,
@@ -795,10 +839,14 @@ def swiglu_bwd(
         dxy: optional output gradient tensor of shape (T, 2*D). If None in default mode,
            allocated with torch.empty. When activation_buffer is provided, dxy is REQUIRED
            and must be a byte offset tensor of shape [1], dtype int64, pointing to the
-           gradient output location in activation_buffer (dxy_offset).
+           gradient output location in activation_buffer (dxy_offset), unless
+           output_in_activation_buffer=False, which requires a regular output tensor.
         activation_buffer: Optional persistent buffer for reading input and writing output.
             When provided, saved activations are read from x (xy_offset) and gradients are
             written to dxy (dxy_offset). Upstream gradients are read from dz (dz_offset).
+        output_in_activation_buffer: With activation_buffer, whether the output
+            argument is a device byte offset (default). If False, supply a contiguous
+            output tensor; only inputs use the buffer. Its row capacity bounds writes.
         num_recv_tokens: Optional CUDA tensor containing the active row count.
             Shape: [1], dtype: torch.int32. The output keeps its capacity shape;
             rows at and beyond the bound retain caller-provided contents or are
@@ -820,7 +868,7 @@ def swiglu_bwd(
     Returns:
         If y is provided: tuple of (dx, dy)
         If y is None: single tensor dxy of shape (T, 2*D) containing [dx, dy]
-        If activation_buffer is used: dxy (dxy_offset)
+        If activation_buffer is used: supplied dxy tensor or byte offset, according to output mode.
     """
     situ_glu, situ_glu_gate_beta, situ_glu_up_beta = canonical_situ_glu(
         situ_glu, situ_glu_gate_beta, situ_glu_up_beta
@@ -859,9 +907,14 @@ def swiglu_bwd(
         assert dxy is not None, (
             "dxy (dxy_offset) required when activation_buffer is provided"
         )
-        assert dxy.shape == (1,) and dxy.dtype == torch.int64, (
-            f"dxy must be shape [1] and dtype int64 when activation_buffer is provided, got shape={dxy.shape}, dtype={dxy.dtype}"
-        )
+        if output_in_activation_buffer:
+            assert dxy.shape == (1,) and dxy.dtype == torch.int64, (
+                f"dxy must be shape [1] and dtype int64 when activation_buffer is provided, got shape={dxy.shape}, dtype={dxy.dtype}"
+            )
+        else:
+            assert dxy.ndim == 2 and dxy.shape[1] == 2 * feature_dim
+            assert dxy.dtype == dtype and dxy.device == activation_buffer.device
+            assert dxy.is_contiguous()
         assert num_recv_tokens is not None, "num_recv_tokens required"
         # Check feature_dim
         assert feature_dim is not None, (
@@ -873,13 +926,13 @@ def swiglu_bwd(
         # Map tensor inputs to offset tensors
         dz_offset = dz
         xy_offset = x
-        dxy_offset = dxy
+        dxy_offset = dxy if output_in_activation_buffer else None
 
         # Calculate strides for activation_buffer mode: xy is (T, 2*D), dxy is (T, 2*D)
         stride_xy_t = feature_dim * 2
         stride_dz = feature_dim
         D = feature_dim
-        T = 0  # Not used in activation_buffer mode, T comes from device tensor
+        T = 0 if output_in_activation_buffer else dxy.shape[0]
 
         # Single kernel launch for activation_buffer mode
         grid = (cta_cap, 1, 1)
@@ -890,9 +943,9 @@ def swiglu_bwd(
             stride_x_t=stride_xy_t,
             ptr_y=xy_offset,
             stride_y_t=stride_xy_t,
-            ptr_dx=dxy_offset,
+            ptr_dx=dxy,
             stride_dx_t=stride_xy_t,
-            ptr_dy=dxy_offset,
+            ptr_dy=dxy if output_in_activation_buffer else dxy[:, D:],
             stride_dy_t=stride_xy_t,
             activation_buffer_ptr=activation_buffer,
             xy_offset_ptr=xy_offset,
@@ -916,7 +969,7 @@ def swiglu_bwd(
             SITU_GLU_UP_BETA=situ_glu_up_beta,
         )
 
-        return dxy_offset
+        return dxy
     else:
         # Regular/chunked mode setup
         chunked = y is None

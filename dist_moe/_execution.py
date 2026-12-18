@@ -260,14 +260,16 @@ class PreparedWeight:
             E4M3 values; NVFP4 stores two packed E2M1 values per byte.
         fprop_scale: Contiguous CUDA scale storage in the blocked layout
             consumed directly by the FPROP kernel.
-        dgrad_data: Contiguous transposed MXFP8 E4M3 DGRAD qdata. It is required
-            for MXFP8 training and absent for inference-only NVFP4.
+        dgrad_data: Format-specific DGRAD qdata. Training requires this operand;
+            NVFP4 retains a separately packed transposed orientation.
         dgrad_scale: Contiguous blocked DGRAD scales with the orientation
-            matching ``dgrad_data``; absent for NVFP4.
+            matching ``dgrad_data``; omitted by inference-only preparation.
         global_scale: Optional per-expert FP32 global scale required by NVFP4.
-        global_scale_inv: Optional precomputed reciprocal of ``global_scale``.
-            Fused NVFP4 inference consumes this directly so CUDA graph replay
-            does not launch a reciprocal on every invocation.
+        global_scale_inv: Optional per-expert FP32 dequantization factor.
+            Inference computes it as the reciprocal of ``global_scale``.
+            NVFP4 training preserves TorchAO's direct ``amax / 2688`` arithmetic;
+            reconstructing it from its rounded reciprocal can differ by one ulp.
+            Kernels consume the retained factor without a replay-time reciprocal.
     """
 
     source: torch.Tensor
@@ -314,7 +316,7 @@ class PreparedWeight:
             dgrad_data: Optional quantized DGRAD weight data.
             dgrad_scale: Optional DGRAD-oriented scale storage.
             global_scale: Optional per-expert global scale.
-            global_scale_inv: Optional reciprocal global scale.
+            global_scale_inv: Optional retained per-expert dequantization factor.
             interleaved_fc13: Whether FPROP rows contain adjacent gate/up
                 groups for the inference-only fused SwiGLU kernels.
 

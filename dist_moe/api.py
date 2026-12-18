@@ -260,7 +260,8 @@ class BlockScaledConfig:
     """CuTe block-scaled compute policy for a distributed MoE context.
 
     Args:
-        format: MXFP8 E4M3 training/inference or NVIDIA FP4 inference operands.
+        format: MXFP8 E4M3 training/inference or NVIDIA FP4 operands. NVFP4
+            training currently uses the staged prototype.
         fast_math: Whether MXFP8 fused SwiGLU uses approximate sigmoid math.
             SiTU-GLU tanhs remain precise. Its default gate bound of four
             reuses that tanh for sigmoid regardless of this flag; other bounds
@@ -268,7 +269,7 @@ class BlockScaledConfig:
             does not support this option.
         pipeline: ``"staged"`` for separate expert GEMMs or ``"mega"`` for
             the fused chunk-pipelined forward. MXFP8 Mega also fuses each
-            DGRAD/WGRAD pair; NVFP4 remains forward-only.
+            DGRAD/WGRAD pair; NVFP4 Mega remains forward-only.
         kernel_config: Optional expert pipeline override; ``None`` selects the
             shape-aware defaults.
     """
@@ -324,7 +325,16 @@ def _validate_block_scaled_config(config: Config) -> None:
         )
     if policy.format is BlockScaledFormat.NVFP4:
         if not config.inference:
-            raise ValueError("NVFP4 DistMoE is inference-only")
+            if policy.pipeline != "staged":
+                raise ValueError("NVFP4 training currently requires pipeline='staged'")
+            if config.activation != "swiglu":
+                raise ValueError("NVFP4 training currently supports plain SwiGLU")
+            if policy.kernel_config is not None:
+                raise ValueError(
+                    "NVFP4 training currently uses automatic GEMM configurations"
+                )
+            if config.vmm is not None:
+                raise ValueError("NVFP4 training has not yet validated VMM scratch")
         if (
             config.hidden_dim % _NVFP4_DIM_MULTIPLE
             or config.intermediate_dim % _NVFP4_DIM_MULTIPLE
@@ -4004,9 +4014,10 @@ def routed_experts(  # noqa: C901
         w13_weight: Local BF16 gate/up weight with shape
             ``[E_local, 2, F, D]``, ``[E_local, 2F, D]``, or
             ``[E_local * 2F, D]``, or a prepared MXFP8/NVFP4 operand whose
-            source has one of those shapes. NVFP4 requires prepared weights
-            and an inference context. BF16 inference also takes a
-            ``PreparedBf16Weight`` (block-major) for W13 and W2 together.
+            source has one of those shapes. NVFP4 inference requires prepared
+            weights; staged NVFP4 training also accepts native BF16 weights.
+            BF16 inference also takes a ``PreparedBf16Weight`` (block-major)
+            for W13 and W2 together.
         w2_weight: Local BF16 down weight with shape ``[E_local, D, F]`` or
             ``[E_local * D, F]``, or a matching prepared MXFP8/NVFP4 or
             ``PreparedBf16Weight`` operand.
