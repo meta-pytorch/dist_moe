@@ -386,3 +386,70 @@ def effective_hbm_bandwidth(case: Case, rank: int, latency: dict) -> dict:
         "includes_padding_or_replay": False,
         "phases": phases,
     }
+
+
+# Staged MXFP8 training kernels, matched by symbol substring (first match wins).
+_KERNEL_CLASSES = (
+    ("prepare", "_prepare_"),  # ~5 us setup launch before each GEMM below
+    ("fprop_swiglu_fwd_combine", "fprop_swiglu_fwd_combine"),
+    ("fprop_dispatch", "fprop_dispatch"),
+    ("dgrad_swiglu_bwd_combine", "dgrad_swiglu_bwd_combine"),
+    ("dgrad_dispatch", "dgrad_dispatch"),
+    ("wgrad", "grouped_gemm_wgrad"),
+    ("quantize", "quantize"),
+    ("barrier", "barrier"),
+    ("memcpy", "Memcpy"),
+)
+
+
+def kernel_breakdown(path: Path) -> dict:
+    """Split a staged-training trace into time per GEMM kernel.
+
+    Kernels are named by the ``dist_blockscaled_grouped_gemm_*`` entry point
+    that launches them. One profiled iteration runs fprop_dispatch and
+    fprop_swiglu_fwd_combine (forward), optionally both again (backward
+    recompute), then dgrad_dispatch, dgrad_swiglu_bwd_combine and two
+    weight-gradient GEMMs. dW2 and dW13 share one kernel, so they are named by
+    launch order within an iteration (dW2 first); a new iteration starts at
+    the first fprop_dispatch after a dgrad_swiglu_bwd_combine.
+    Times are GPU kernel durations per iteration in milliseconds.
+    """
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt") as stream:
+        events = json.load(stream).get("traceEvents", [])
+    kernels = sorted(
+        (e for e in events if e.get("cat") == "kernel" and "dur" in e),
+        key=lambda e: e["ts"],
+    )
+    totals: dict[str, list] = {}
+    iterations, seen = 0, {}
+    for event in kernels:
+        name = event.get("name", "")
+        cls = next((c for c, key in _KERNEL_CLASSES if key in name), "other")
+        if cls == "fprop_dispatch" and (
+            iterations == 0 or seen.get("dgrad_swiglu_bwd_combine")
+        ):
+            iterations, seen = iterations + 1, {}
+        if cls in ("fprop_dispatch", "fprop_swiglu_fwd_combine"):
+            seen[cls] = seen.get(cls, 0) + 1
+            if seen[cls] > 1:
+                cls = f"{cls} rerun"
+        elif cls == "wgrad":
+            seen["wgrad"] = seen.get("wgrad", 0) + 1
+            cls = "dW2" if seen["wgrad"] == 1 else "dW13"
+        elif cls in ("dgrad_dispatch", "dgrad_swiglu_bwd_combine"):
+            seen[cls] = seen.get(cls, 0) + 1
+        entry = totals.setdefault(cls, [0.0, 0])
+        entry[0] += event["dur"]
+        entry[1] += 1
+    n = max(iterations, 1)
+    return {
+        "iterations": iterations,
+        "ms_per_iteration": {
+            k: round(v[0] / n / 1000, 4) for k, v in sorted(totals.items())
+        },
+        "launches_per_iteration": {k: v[1] / n for k, v in sorted(totals.items())},
+        "kernel_union_ms_per_iteration": round(_busy_ms(kernels) / n, 4)
+        if kernels
+        else 0.0,
+    }

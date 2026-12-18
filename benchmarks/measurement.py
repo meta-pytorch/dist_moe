@@ -196,6 +196,15 @@ def profile(workload: Workload, iteration, directory: Path) -> dict:
         and workload.case.backend == "dist_moe",
         graph=isinstance(iteration, GraphIteration),
     )
+    if workload.training and workload.case.pipeline == "staged":
+        from .metrics import kernel_breakdown, write_json
+
+        try:
+            breakdown = kernel_breakdown(path)
+        except Exception as error:  # diagnostic only; never fail the case
+            breakdown = {"state": "Failed", "error": repr(error)}
+        write_json(directory / "kernels.json", breakdown)
+        trace["kernels"] = breakdown
     if workload.case.shared_expert_schedule == "sequential":
         overlap = trace["timeline"]["shared_routed_overlap_ms"]
         if overlap > 1e-6:
