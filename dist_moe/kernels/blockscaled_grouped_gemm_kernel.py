@@ -18,18 +18,24 @@ import torch
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from . import sm103_blockscaled_helpers as sm103
+from ._dsl_compat import thread_exit
+from ._quant_conversion import _cvt_bf16x2_to_f32x2, _pack_b16x2
 from .activation_buffer import (
     ACTIVATION_A_Q_OFFSET,
     ACTIVATION_A_SCALE_OFFSET,
     ACTIVATION_B_Q_OFFSET,
     ACTIVATION_B_SCALE_OFFSET,
     ACTIVATION_C_OFFSET,
+    ACTIVATION_SOURCE_X_OFFSET,
+    ACTIVATION_SOURCE_Y_OFFSET,
     MISSING_ACTIVATION_OFFSET,
 )
 from .blockscaled_config import (
     _format_has_fp4_b,
     MXFP8_E4M3,
 )
+from .blockscaled_scatter import scatter_blockscaled_epilogue
+from .blockscaled_quantization_common import _apply_block_scaled_quant_dxy_values_f32x2
 from .blockscaled_entrypoints import kernel
 from .blockscaled_gemm_tiles import (
     _blockscaled_mma_consumer_tile,
@@ -47,6 +53,7 @@ from .config import (
     uses_paged_blockscaled_scale_rows,
 )
 from .grouped_gemm_kernel import (
+    _activation_buffer_rows,
     _BAR_EPILOG_SYNC,
     _cap_tmem_ld_repetition,
     _epilog_wait_pending_tma_store,
@@ -76,6 +83,7 @@ from .tile_scheduler import (
 )
 
 _TENSORMAP_DESCRIPTOR_INT64S: int = 16
+_NVFP4_SWIGLU_THREADS: int = 128
 
 
 _BLOCKSCALED_TENSORMAP_DESCRIPTOR_COUNT: int = 5
@@ -91,6 +99,7 @@ def _activation_buffer_operand_offsets(
     activation_offsets: cute.Tensor,
     offset_base: cutlass.Constexpr[int],
     swap_ab: cutlass.Constexpr[bool],
+    peer_scatter: cutlass.Constexpr[bool] = False,
 ):
     a_idx = offset_base + (
         ACTIVATION_B_Q_OFFSET if cutlass.const_expr(swap_ab) else ACTIVATION_A_Q_OFFSET
@@ -113,7 +122,9 @@ def _activation_buffer_operand_offsets(
     return (
         cutlass.Int64(activation_offsets[a_idx]),
         cutlass.Int64(activation_offsets[b_idx]),
-        cutlass.Int64(activation_offsets[c_idx]),
+        cutlass.Int64(MISSING_ACTIVATION_OFFSET)
+        if cutlass.const_expr(peer_scatter)
+        else cutlass.Int64(activation_offsets[c_idx]),
         cutlass.Int64(activation_offsets[sfa_idx]),
         cutlass.Int64(activation_offsets[sfb_idx]),
     )
@@ -126,6 +137,7 @@ def _activation_buffer_pointer_strides(
     activation_offsets: cute.Tensor,
     offset_base: cutlass.Constexpr[int],
     swap_ab: cutlass.Constexpr[bool],
+    peer_scatter: cutlass.Constexpr[bool] = False,
 ) -> BlockscaledPointerStrideArgs:
     base_ptrs, tensor_strides, sf_strides = pointer_strides
 
@@ -135,6 +147,7 @@ def _activation_buffer_pointer_strides(
             activation_offsets,
             offset_base,
             swap_ab,
+            peer_scatter,
         )
     )
     if a_offset >= cutlass.Int64(0):
@@ -152,6 +165,95 @@ def _activation_buffer_pointer_strides(
         tensor_strides,
         sf_strides,
     )
+
+
+@cute.jit
+def _nvfp4_swiglu_bwd_tiles(
+    output: cute.Tensor,
+    offsets_ptr: cutlass.Int64,
+    arena: cutlass.Int64,
+    splits: cute.Tensor,
+    groups: cutlass.Constexpr[int],
+    fast_math: cutlass.Constexpr[bool],
+):
+    """Write BF16 dH1 from the saved gate/up and W2 input gradient."""
+    words = cute.recast_tensor(output, cutlass.Uint32)
+    dim = cute.size(words, mode=[1]) // 2
+    rows = cutlass.min(_activation_buffer_rows(splits, groups), output.shape[0])
+    offsets = cute.make_ptr(
+        cutlass.Int64, offsets_ptr, cute.AddressSpace.gmem, assumed_align=8
+    )
+    gate_up = cute.make_ptr(
+        cutlass.Uint32,
+        arena + cute.arch.load(offsets + ACTIVATION_SOURCE_Y_OFFSET, cutlass.Int64),
+        cute.AddressSpace.gmem,
+        assumed_align=16,
+    )
+    dz = cute.make_ptr(
+        cutlass.Uint32,
+        arena + cute.arch.load(offsets + ACTIVATION_SOURCE_X_OFFSET, cutlass.Int64),
+        cute.AddressSpace.gmem,
+        assumed_align=16,
+    )
+    block, _, _ = cute.arch.block_idx()
+    grid, _, _ = cute.arch.grid_dim()
+    thread, _, _ = cute.arch.thread_idx()
+    words_per_thread: cutlass.Constexpr[int] = 4
+    tile_size: cutlass.Constexpr[int] = _NVFP4_SWIGLU_THREADS * words_per_thread
+    word_layout = cute.make_layout((words_per_thread,))
+    copy_atom = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128
+    )
+    tiles_per_row = cute.ceil_div(dim, tile_size)
+    for tile in cutlass.range(block - groups, rows * tiles_per_row, grid - groups):
+        row = tile // tiles_per_row
+        col = tile % tiles_per_row * tile_size + thread * words_per_thread
+        if col < dim:
+            row_start = cutlass.Int64(row) * dim
+            index = cute.assume(row_start + col, divby=words_per_thread)
+            pair_index = cute.assume(2 * row_start + col, divby=words_per_thread)
+            up_index = cute.assume(pair_index + dim, divby=words_per_thread)
+            gate_words = cute.make_rmem_tensor(word_layout, cutlass.Uint32)
+            up_words = cute.make_rmem_tensor(word_layout, cutlass.Uint32)
+            grad_words = cute.make_rmem_tensor(word_layout, cutlass.Uint32)
+            dx_words = cute.make_rmem_tensor(word_layout, cutlass.Uint32)
+            dy_words = cute.make_rmem_tensor(word_layout, cutlass.Uint32)
+            cute.copy(
+                copy_atom,
+                cute.make_tensor(gate_up + pair_index, word_layout),
+                gate_words,
+            )
+            cute.copy(
+                copy_atom, cute.make_tensor(gate_up + up_index, word_layout), up_words
+            )
+            cute.copy(copy_atom, cute.make_tensor(dz + index, word_layout), grad_words)
+            for i in cutlass.range_constexpr(words_per_thread):
+                gate = _cvt_bf16x2_to_f32x2(gate_words[i])
+                up = _cvt_bf16x2_to_f32x2(up_words[i])
+                grad = _cvt_bf16x2_to_f32x2(grad_words[i])
+                dx, dy, _ = _apply_block_scaled_quant_dxy_values_f32x2(
+                    grad, gate, up, fast_math
+                )
+                dx_words[i] = _pack_b16x2(
+                    dx[0].to(cutlass.BFloat16),
+                    dx[1].to(cutlass.BFloat16),
+                    cutlass.BFloat16,
+                ).to(cutlass.Uint32)
+                dy_words[i] = _pack_b16x2(
+                    dy[0].to(cutlass.BFloat16),
+                    dy[1].to(cutlass.BFloat16),
+                    cutlass.BFloat16,
+                ).to(cutlass.Uint32)
+            cute.copy(
+                copy_atom,
+                dx_words,
+                cute.make_tensor(words.iterator + pair_index, word_layout),
+            )
+            cute.copy(
+                copy_atom,
+                dy_words,
+                cute.make_tensor(words.iterator + up_index, word_layout),
+            )
 
 
 def _make_flexible_smem_layout_sfa(
@@ -803,7 +905,33 @@ class BlockScaledGroupedGemmKernel:
         activation_buffer_size_bytes: cutlass.Int64,
         activation_offsets: cute.Tensor,
         use_activation_buffer: cutlass.Constexpr[bool],
+        conditional_execution: cute.Tensor | None = None,
+        nvfp4_metadata: tuple[cute.Tensor, cute.Tensor, cute.Tensor] | None = None,
+        nvfp4_wgrad_factors_ptr: cutlass.Int64 | None = None,
+        peer_scatter: cutlass.Constexpr[bool] = False,
+        swiglu_bwd: tuple[cute.Tensor, cutlass.Int64] | None = None,
+        swiglu_bwd_fast_math: cutlass.Constexpr[bool] = False,
     ):
+        prepare_g = cute.arch.block_idx()[0]
+        if cutlass.const_expr(conditional_execution is not None):
+            if conditional_execution[0] == cutlass.Int32(0):
+                if cutlass.const_expr(nvfp4_metadata is not None):
+                    if prepare_g < G and cute.arch.thread_idx()[0] == 0:
+                        ends, _, _ = nvfp4_metadata
+                        ends[prepare_g] = cutlass.Int32(0)
+                thread_exit()
+        if cutlass.const_expr(swiglu_bwd is not None):
+            if prepare_g >= G:
+                output, swiglu_offsets = swiglu_bwd
+                _nvfp4_swiglu_bwd_tiles(
+                    output,
+                    swiglu_offsets,
+                    activation_buffer_base_ptr,
+                    split_sizes,
+                    G,
+                    swiglu_bwd_fast_math,
+                )
+                thread_exit()
         base_ptrs, tensor_strides, sf_strides = pointer_strides
         activation_buffer_operand_offsets = (
             cutlass.Int64(MISSING_ACTIVATION_OFFSET),
@@ -817,6 +945,7 @@ class BlockScaledGroupedGemmKernel:
                 activation_offsets,
                 0,
                 self.SWAP_AB,
+                peer_scatter,
             )
             pointer_strides = _activation_buffer_pointer_strides(
                 pointer_strides,
@@ -824,11 +953,11 @@ class BlockScaledGroupedGemmKernel:
                 activation_offsets,
                 0,
                 self.SWAP_AB,
+                peer_scatter,
             )
             base_ptrs, tensor_strides, sf_strides = pointer_strides
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
-        prepare_g = cute.arch.block_idx()[0]
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.prepare_shared_storage)
@@ -893,6 +1022,8 @@ class BlockScaledGroupedGemmKernel:
             sf_dtype=self.sf_dtype,
             sf_vec_size=self.sf_vec_size,
             use_sm103_ultra=self.USE_SM103_ULTRA,
+            nvfp4_metadata=nvfp4_metadata,
+            nvfp4_wgrad_factors_ptr=nvfp4_wgrad_factors_ptr,
         )
 
     @cute.jit
@@ -925,6 +1056,15 @@ class BlockScaledGroupedGemmKernel:
         use_a_global_scale_inv: cutlass.Constexpr[bool],
         use_b_global_scale_inv: cutlass.Constexpr[bool],
         stream: cuda.CUstream,
+        output_row_ptrs: cute.Tensor | None = None,
+        conditional_execution: cute.Tensor | None = None,
+        a_global_scale_inv_per_expert: cutlass.Constexpr[bool] = False,
+        launch_prepare: cutlass.Constexpr[bool] = True,
+        launch_gemm: cutlass.Constexpr[bool] = True,
+        nvfp4_metadata: tuple[cute.Tensor, cute.Tensor, cute.Tensor] | None = None,
+        prepare_nvfp4_wgrad_factors: cutlass.Constexpr[bool] = False,
+        swiglu_bwd: tuple[cute.Tensor, cutlass.Int64] | None = None,
+        swiglu_bwd_fast_math: cutlass.Constexpr[bool] = False,
     ):
         eff_tensor_a, eff_tensor_b = _swap_if(self.SWAP_AB, tensor_a, tensor_b)
         eff_tensor_sfa, eff_tensor_sfb = _swap_if(self.SWAP_AB, tensor_sfa, tensor_sfb)
@@ -1137,13 +1277,20 @@ class BlockScaledGroupedGemmKernel:
             self.c_dtype,
             self.sf_dtype,
             G,
-            use_a_global_scale_inv,
+            use_a_global_scale_inv and not a_global_scale_inv_per_expert,
         )
         self.prepare_shared_storage = self._make_prepare_shared_storage()
 
         grid = (num_clusters * self.NUM_CTAS, 1, 1)
 
-        if cutlass.const_expr(use_device_tensormaps):
+        if cutlass.const_expr(use_device_tensormaps and launch_prepare):
+            prepare_blocks = G
+            prepare_threads = 32
+            if cutlass.const_expr(swiglu_bwd is not None):
+                output, _ = swiglu_bwd
+                ctas_per_sm = 16 if output.shape[1] >= 8192 else 4
+                prepare_blocks += ctas_per_sm * num_clusters * self.NUM_CTAS
+                prepare_threads = _NVFP4_SWIGLU_THREADS
             self.prepare_kernel(
                 tma_atom_a=tma_atom_a,
                 tma_atom_b=tma_atom_b,
@@ -1166,53 +1313,67 @@ class BlockScaledGroupedGemmKernel:
                 activation_buffer_size_bytes=activation_buffer_size_bytes,
                 activation_offsets=activation_offsets,
                 use_activation_buffer=use_activation_buffer,
+                conditional_execution=conditional_execution,
+                nvfp4_metadata=nvfp4_metadata,
+                nvfp4_wgrad_factors_ptr=(
+                    b_global_scale_inv_ptr
+                    if cutlass.const_expr(prepare_nvfp4_wgrad_factors)
+                    else None
+                ),
+                peer_scatter=output_row_ptrs is not None,
+                swiglu_bwd=swiglu_bwd,
+                swiglu_bwd_fast_math=swiglu_bwd_fast_math,
             ).launch(
-                grid=(G, 1, 1),
-                block=(32, 1, 1),
+                grid=(prepare_blocks, 1, 1),
+                block=(prepare_threads, 1, 1),
                 stream=stream,
             )
 
-        self.kernel(
-            tma_atom_a=tma_atom_a,
-            tma_atom_b=tma_atom_b,
-            tma_atom_sfa=tma_atom_sfa,
-            tma_atom_sfb=tma_atom_sfb,
-            tma_atom_c=tma_atom_c,
-            mA=tma_tensor_a,
-            mB=tma_tensor_b,
-            mSFA=tma_tensor_sfa,
-            mSFB=tma_tensor_sfb,
-            mC=tma_tensor_c,
-            a_smem_layout_staged=self.a_smem_layout_staged,
-            b_smem_layout_staged=self.b_smem_layout_staged,
-            sfa_smem_layout_staged=self.sfa_smem_layout_staged,
-            sfb_smem_layout_staged=self.sfb_smem_layout_staged,
-            sfb_tma_smem_layout_staged=self.sfb_tma_smem_layout_staged,
-            epi_smem_layout_staged=self.epi_smem_layout_staged,
-            epi_tile=self.epi_tile,
-            cluster_layout_vmnk=self.cluster_layout_vmnk,
-            cluster_layout_sfb_vmnk=self.cluster_layout_sfb_vmnk,
-            tiled_mma=self.tiled_mma,
-            tiled_mma_sfb=self.tiled_mma_sfb,
-            split_sizes=split_sizes,
-            counter_ptr=counter.iterator,
-            tensormaps=tensormaps,
-            G=G,
-            M=M,
-            N=N,
-            K=K,
-            local_rank=local_rank,
-            use_device_tensormaps=use_device_tensormaps,
-            a_global_scale_inv_ptr=a_global_scale_inv_ptr,
-            b_global_scale_inv_ptr=b_global_scale_inv_ptr,
-            use_a_global_scale_inv=use_a_global_scale_inv,
-            use_b_global_scale_inv=use_b_global_scale_inv,
-        ).launch(
-            grid=grid,
-            block=(self.THREADS_PER_CTA, 1, 1),
-            cluster=(*self.cluster_shape_mn, 1),
-            stream=stream,
-        )
+        if cutlass.const_expr(launch_gemm):
+            self.kernel(
+                tma_atom_a=tma_atom_a,
+                tma_atom_b=tma_atom_b,
+                tma_atom_sfa=tma_atom_sfa,
+                tma_atom_sfb=tma_atom_sfb,
+                tma_atom_c=tma_atom_c,
+                mA=tma_tensor_a,
+                mB=tma_tensor_b,
+                mSFA=tma_tensor_sfa,
+                mSFB=tma_tensor_sfb,
+                mC=tma_tensor_c,
+                a_smem_layout_staged=self.a_smem_layout_staged,
+                b_smem_layout_staged=self.b_smem_layout_staged,
+                sfa_smem_layout_staged=self.sfa_smem_layout_staged,
+                sfb_smem_layout_staged=self.sfb_smem_layout_staged,
+                sfb_tma_smem_layout_staged=self.sfb_tma_smem_layout_staged,
+                epi_smem_layout_staged=self.epi_smem_layout_staged,
+                epi_tile=self.epi_tile,
+                cluster_layout_vmnk=self.cluster_layout_vmnk,
+                cluster_layout_sfb_vmnk=self.cluster_layout_sfb_vmnk,
+                tiled_mma=self.tiled_mma,
+                tiled_mma_sfb=self.tiled_mma_sfb,
+                split_sizes=split_sizes,
+                counter_ptr=counter.iterator,
+                tensormaps=tensormaps,
+                G=G,
+                M=M,
+                N=N,
+                K=K,
+                local_rank=local_rank,
+                use_device_tensormaps=use_device_tensormaps,
+                a_global_scale_inv_ptr=a_global_scale_inv_ptr,
+                b_global_scale_inv_ptr=b_global_scale_inv_ptr,
+                use_a_global_scale_inv=use_a_global_scale_inv,
+                use_b_global_scale_inv=use_b_global_scale_inv,
+                output_row_ptrs=output_row_ptrs,
+                conditional_execution=conditional_execution,
+                a_global_scale_inv_per_expert=a_global_scale_inv_per_expert,
+            ).launch(
+                grid=grid,
+                block=(self.THREADS_PER_CTA, 1, 1),
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+            )
 
     kernel = kernel
 
@@ -1750,6 +1911,8 @@ class BlockScaledGroupedGemmKernel:
         postprocess_n_size: cutlass.Int32 = 0,
         postprocess_row_prefix: cutlass.Int32 | None = None,
         dynamic_n=None,
+        a_global_scale_inv_per_expert: cutlass.Constexpr[bool] = False,
+        a_expert_scale: cutlass.Float32 = 1.0,
     ) -> cutlass.Boolean:
         # The postprocess store may target an activation-ring row base while
         # `split_prefix` stays logical for the NVFP4 per-row global scales.
@@ -1760,7 +1923,9 @@ class BlockScaledGroupedGemmKernel:
         cute.arch.mbarrier_wait(sync.tmem_full_mbar + tmem_buf, tmem_phase)
         if cutlass.const_expr(use_device_tensormaps):
             (c_desc_ptr,) = tma_desc_ptrs
-        if cutlass.const_expr(use_a_global_scale_inv):
+        if cutlass.const_expr(
+            use_a_global_scale_inv and not a_global_scale_inv_per_expert
+        ):
             _stage_a_global_scale_inv(
                 tidx,
                 a_global_scale_inv_ptr,
@@ -1908,8 +2073,11 @@ class BlockScaledGroupedGemmKernel:
                             ):
                                 a_scales: list = []
                                 for pair_idx in cutlass.range_constexpr(2):
-                                    a_scale = cutlass.Float32(1.0)
-                                    if cutlass.const_expr(use_a_global_scale_inv):
+                                    a_scale = a_expert_scale
+                                    if cutlass.const_expr(
+                                        use_a_global_scale_inv
+                                        and not a_global_scale_inv_per_expert
+                                    ):
                                         coord = tRS_cAcc[value_idx + pair_idx]
                                         if cutlass.const_expr(self.SWAP_AB):
                                             row_in_tile = (
@@ -2062,6 +2230,7 @@ class BlockScaledGroupedGemmKernel:
         postprocess_output: cute.Tensor | None = None,
         postprocess_scale: cute.Tensor | None = None,
         postprocess_store: cutlass.Constexpr[bool] = False,
+        a_global_scale_inv_per_expert: cutlass.Constexpr[bool] = False,
     ):
         M, N, K = problem.mnk
         tTR_rAcc, tiled_copy_r2s, tRS_rC, tRS_sC = epilog_copy
@@ -2094,6 +2263,12 @@ class BlockScaledGroupedGemmKernel:
             self.SWAP_AB,
         )
         work = visitor.get_work(tile_idx)
+        a_scale_ptr = cute.make_ptr(
+            cutlass.Float32,
+            a_global_scale_inv_ptr,
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        )
         b_scale_ptr = cute.make_ptr(
             cutlass.Float32,
             b_global_scale_inv_ptr,
@@ -2128,6 +2303,11 @@ class BlockScaledGroupedGemmKernel:
             else:
                 tma_desc_ptrs = ()
 
+            a_expert_scale = cutlass.Float32(1.0)
+            if cutlass.const_expr(
+                use_a_global_scale_inv and a_global_scale_inv_per_expert
+            ):
+                a_expert_scale = cute.arch.load(a_scale_ptr + g, cutlass.Float32)
             b_scale = cutlass.Float32(1.0)
             if cutlass.const_expr(use_b_global_scale_inv):
                 b_scale = cute.arch.load(b_scale_ptr + g, cutlass.Float32)
@@ -2184,6 +2364,8 @@ class BlockScaledGroupedGemmKernel:
                     a_global_scale_inv_ptr=a_global_scale_inv_ptr,
                     use_a_global_scale_inv=use_a_global_scale_inv,
                     use_b_global_scale_inv=use_b_global_scale_inv,
+                    a_global_scale_inv_per_expert=a_global_scale_inv_per_expert,
+                    a_expert_scale=a_expert_scale,
                     postprocess_output=postprocess_output,
                     postprocess_scale=postprocess_scale,
                     postprocess_store=postprocess_store,
@@ -2487,6 +2669,52 @@ class BlockScaledGroupedGemmKernel:
         return cute.make_layout(
             (atom_shape, num_n_atoms, shape[1], shape[2]),
             stride=(atom_stride, atom_n_stride, stride[1], stride[2]),
+        )
+
+    @cute.jit
+    def _blockscaled_epilog_postprocess_store(
+        self,
+        tidx,
+        sC_stage,
+        output_words,
+        output_scale,
+        tile_m_idx,
+        tile_n_idx,
+        c_tile_indices,
+        mma_m_idx,
+        mma_n_idx,
+        subtile_idx,
+        num_mma_atoms_m,
+        num_mma_atoms_n,
+        cm_start,
+        scale_cm_start,
+        m_size,
+        n_size,
+        cluster_cta_rank,
+    ) -> None:
+        """Scatter the BF16 epilogue stage directly to the routed peer rows."""
+        scatter_blockscaled_epilogue(
+            tidx % (32 * len(self.EPILOG_WARP_IDS)),
+            sC_stage,
+            output_words.iterator,
+            tile_m_idx,
+            tile_n_idx,
+            mma_m_idx,
+            mma_n_idx,
+            subtile_idx,
+            num_mma_atoms_m,
+            num_mma_atoms_n,
+            cm_start,
+            n_size if self.SWAP_AB else m_size,
+            m_size if self.SWAP_AB else n_size,
+            self.c_dtype.width // 8,
+            cluster_cta_rank,
+            block_size_m=self.BLOCK_SIZE_M,
+            block_size_n=self.BLOCK_SIZE_N,
+            num_ctas=self.NUM_CTAS,
+            epilogue_threads=32 * len(self.EPILOG_WARP_IDS),
+            swap_ab=self.SWAP_AB,
+            cached_rows=False,
         )
 
 

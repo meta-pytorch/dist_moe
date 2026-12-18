@@ -1473,8 +1473,8 @@ class DistMoeConfigTest(unittest.TestCase):
                 fast_math=True,
             )
 
-    def test_nvfp4_requires_inference_and_aligned_dimensions(self) -> None:
-        """Reject NVFP4 training and shapes outside the kernel contract."""
+    def test_nvfp4_training_requires_staged_and_aligned_dimensions(self) -> None:
+        """Accept staged NVFP4 training and reject unsupported pipelines or dimensions."""
         nvfp4 = dist_moe.BlockScaledConfig(format=dist_moe.BlockScaledFormat.NVFP4)
         common = {
             "max_num_local_input_tokens": 4,
@@ -1484,8 +1484,15 @@ class DistMoeConfigTest(unittest.TestCase):
             "max_moe_layers_per_activation_slot": 1,
             "block_scaled": nvfp4,
         }
-        with self.assertRaisesRegex(ValueError, "inference-only"):
-            dist_moe.Config(hidden_dim=256, **common)
+        dist_moe.Config(hidden_dim=256, **common)
+        with self.assertRaisesRegex(ValueError, "requires pipeline='staged'"):
+            dist_moe.Config(
+                hidden_dim=256,
+                **{
+                    **common,
+                    "block_scaled": dataclasses.replace(nvfp4, pipeline="mega"),
+                },
+            )
         with self.assertRaisesRegex(ValueError, "multiple of 256"):
             dist_moe.Config(hidden_dim=128, inference=True, **common)
 
@@ -2331,7 +2338,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     )
 
     def test_nvfp4_weight_preparation_owns_inverse_global_scale(self) -> None:
-        """Prepared NVFP4 weights retain both global-scale orientations."""
+        """Prepared inference weights retain both exact global-scale orientations."""
         weight = torch.randn(
             2,
             128,
@@ -2343,6 +2350,7 @@ class DistMoeKernelTest(unittest.TestCase):
         prepared = dist_moe.prepare_block_scaled_weight(
             weight,
             dist_moe.BlockScaledConfig(format=dist_moe.BlockScaledFormat.NVFP4),
+            inference=True,
         )
 
         assert prepared.global_scale is not None

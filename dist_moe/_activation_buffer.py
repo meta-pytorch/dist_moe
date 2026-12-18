@@ -1096,6 +1096,7 @@ class BlockscaledStorageConfig:
             dim
             * ((rows + self.sf_vec_size - 1) // self.sf_vec_size)
             * self.scale_element_size
+            + rows * self.row_global_scale_element_size
         )
         return qdata, scales
 
