@@ -173,9 +173,24 @@ def _runtime_identity(case: Case | None = None) -> dict:
             for name in ("NCCL_P2P_DISABLE", "NCCL_MNNVL_ENABLE", "NCCL_DMABUF_ENABLE")
         },
     }
+    unpinned = os.environ.get("DIST_MOE_BENCH_UNPINNED") == "1"
     for name in ("nvidia-cutlass-dsl", "cuda-bindings", "triton", "nvidia-ml-py"):
-        result[name] = importlib.metadata.version(name)
+        try:
+            result[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            if not unpinned:
+                raise
+            result[name] = "not installed"
+    result["device_name"] = torch.cuda.get_device_name(device)
+    result["device_capability"] = list(torch.cuda.get_device_capability(device))
     if case is not None:
+        if unpinned:
+            # Portability run (e.g. Vera Rubin): not the frozen GB300 runtime.
+            result["frozen_provider"] = {
+                "state": "Not Verified",
+                "reason": "DIST_MOE_BENCH_UNPINNED=1: device and runtime pins not enforced",
+            }
+            return result
         from .provenance import verify_runtime
 
         if torch.cuda.get_device_capability(device) != (10, 3):
@@ -276,11 +291,15 @@ def run_case(  # noqa: C901
             if not local_check
             else {"state": "Not Run", "reason": "focused local numerical/memory check"}
         )
-        bandwidth = (
-            nvlink_bandwidth(workload, iteration)
-            if not validation_only and not local_check
-            else {"state": "Not Run", "reason": "validation-only execution"}
-        )
+        if validation_only or local_check:
+            bandwidth = {"state": "Not Run", "reason": "validation-only execution"}
+        elif os.environ.get("DIST_MOE_BENCH_UNPINNED") == "1":
+            try:
+                bandwidth = nvlink_bandwidth(workload, iteration)
+            except Exception as error:  # e.g. NVML GPM unsupported on this GPU
+                bandwidth = {"state": "Failed", "error": repr(error)}
+        else:
+            bandwidth = nvlink_bandwidth(workload, iteration)
         latency = summarize_windows(case, timings) if timings else {}
         metrics = {
             "case": case.to_dict(),

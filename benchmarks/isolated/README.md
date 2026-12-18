@@ -162,3 +162,14 @@ number is the same within the same job.
 reference data. A new run records its actual runtime and every rank's numerical,
 latency, NVLink, effective HBM, allocator and trace artifacts. Effective HBM is
 an analytical byte/time metric rather than measured physical DRAM traffic.
+
+## Run outside the frozen runtime
+
+The campaign above is pinned to GB300 and the versions in
+[runtime.json](runtime.json). To run the same harness on other GPUs or
+runtimes (for example Vera Rubin), set `DIST_MOE_BENCH_UNPINNED=1`. The run
+then skips the device and version checks, records the actual device name,
+compute capability and package versions, and marks the frozen-provider check
+`Not Verified`. If NVLink counters are unavailable on that GPU, the NVLink
+bandwidth record is `Failed` instead of failing the case. These results are not
+comparable to the accepted GB300 records.
