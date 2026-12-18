@@ -103,10 +103,97 @@ def _cleanup_succeeded(
 
 
 class Location(Enum):
-    """Physical backing location for one VMM section."""
+    """Physical backing location for one VMM section.
+
+    ``DIE0`` and ``DIE1`` are device memory attached to one locality domain
+    (die) of a GPU that has two; ``DEVICE`` is ordinary device memory, which
+    the driver spreads over every die.
+    """
 
     DEVICE = "device"
     HOST = "host"
+    DIE0 = "die0"
+    DIE1 = "die1"
+
+    @property
+    def on_device(self) -> bool:
+        """Whether the section is GPU memory (ordinary or on one die)."""
+        return self is not Location.HOST
+
+    @property
+    def locality_domain(self) -> int | None:
+        """Locality-domain ordinal of a die section, else ``None``."""
+        return {Location.DIE0: 0, Location.DIE1: 1}.get(self)
+
+
+def locality_domain_count(device_ordinal: int) -> int:
+    """Return how many locality domains (dies) a GPU reports; 1 when unknown.
+
+    Args:
+        device_ordinal: CUDA device to query.
+
+    Returns:
+        The driver's locality-domain count, or 1 if this driver or GPU does
+        not report one.
+    """
+    attr = getattr(
+        drv.CUdevice_attribute, "CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT", None
+    )
+    if attr is None:
+        return 1
+    err, count = drv.cuDeviceGetAttribute(attr, device_ordinal)
+    if err != drv.CUresult.CUDA_SUCCESS:
+        return 1
+    return max(1, int(count))
+
+
+def die_allocation_granularity(device_ordinal: int) -> int:
+    """Granularity that both ordinary and die sections of a region satisfy.
+
+    Args:
+        device_ordinal: CUDA device with two locality domains.
+
+    Returns:
+        The largest recommended granularity of ordinary, die-0 and die-1 memory.
+    """
+    granularity = get_vmm_allocation_granularity(device_ordinal)
+    for locality_domain in (0, 1):
+        err, die_granularity = drv.cuMemGetAllocationGranularity(
+            _die_allocation_prop(device_ordinal, locality_domain),
+            drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+        )
+        _check(err, "die-section allocation granularity")
+        granularity = max(granularity, int(die_granularity))
+    return granularity
+
+
+def _die_allocation_prop(device_ordinal: int, locality_domain: int) -> Any:
+    """Return pinned device-memory properties for one locality domain.
+
+    Args:
+        device_ordinal: CUDA device that owns the memory.
+        locality_domain: Die ordinal (0 or 1).
+
+    Returns:
+        ``CUmemAllocationProp`` placing physical pages on that die.
+
+    Raises:
+        RuntimeError: If the driver bindings lack locality-domain allocation.
+    """
+    location_type = getattr(
+        drv.CUmemLocationType, "CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN", None
+    )
+    if location_type is None:
+        raise RuntimeError(
+            "die placement needs CUDA driver bindings with "
+            "CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN"
+        )
+    prop = drv.CUmemAllocationProp()
+    prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = location_type
+    prop.location.localized.deviceId = device_ordinal
+    prop.location.localized.localityDomainId = locality_domain
+    return prop
 
 
 @dataclass
@@ -188,6 +275,15 @@ class VMMRegion:
         dev_prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
         dev_prop.location.id = device_ordinal
         granularity = get_vmm_allocation_granularity(device_ordinal)
+        for locality_domain in sorted(
+            {s.location.locality_domain for s in sections} - {None}
+        ):
+            err, die_granularity = drv.cuMemGetAllocationGranularity(
+                _die_allocation_prop(device_ordinal, locality_domain),
+                drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+            )
+            _check(err, "die-section allocation granularity")
+            granularity = max(granularity, int(die_granularity))
         # Public so consumers can re-align caller-provided sizes for an
         # equality comparison against this region's actual section sizes.
         self.granularity = granularity
@@ -262,7 +358,10 @@ class VMMRegion:
             host_prop.location.id = 0
 
         for i, (sz, loc) in enumerate(zip(self.section_sizes, self.section_locations)):
-            prop = dev_prop if loc == Location.DEVICE else host_prop
+            if loc.locality_domain is not None:
+                prop = _die_allocation_prop(device_ordinal, loc.locality_domain)
+            else:
+                prop = dev_prop if loc == Location.DEVICE else host_prop
             err, handle = drv.cuMemCreate(sz, prop, 0)
             self._check_construction(
                 err,
@@ -336,7 +435,8 @@ class VMMRegion:
         """Return physical bytes reserved at one backing location.
 
         Args:
-            location: Device or host backing to total.
+            location: Device or host backing to total. ``DEVICE`` counts all
+                GPU memory, including die sections.
 
         Returns:
             Sum of the mapped section sizes at ``location``.
@@ -347,6 +447,7 @@ class VMMRegion:
                 self.section_sizes, self.section_locations
             )
             if section_location == location
+            or (location == Location.DEVICE and section_location.on_device)
         )
 
     # -- Cleanup ---------------------------------------------------------
