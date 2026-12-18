@@ -71,9 +71,11 @@ from .tile_scheduler import (
     _get_bufidx_phase,
     _WGRAD,
     DynamicTileScheduler,
+    LDDynamicTileScheduler,
     GroupedProblemVisitor,
     StaticTileScheduler,
 )
+from .locality import ld_tile_split, sm_die
 
 _TENSORMAP_DESCRIPTOR_INT64S: int = 16
 
@@ -269,6 +271,14 @@ class BlockScaledGroupedGemmKernel:
     #   6-7  idle (cluster prologue arrive only)
     EPILOG_WARP_IDS: tuple[int, int, int, int] = (0, 1, 2, 3)
     MMA_WARP_ID: int = 4
+    # Experimental die-aware scheduling: experts [0, LD_SPLIT_GROUP) prefer
+    # die 0, the rest die 1 (see ``locality.py``). 0 disables it.
+    LD_SPLIT_GROUP: int = 0
+    # With LD_MIDDLE_SPLIT the split group is chosen per call: the expert
+    # boundary closest to the middle row (locality.ld_split_group).
+    LD_MIDDLE_SPLIT: bool = False
+    # SM -> die mask for this device (8 x 32-bit words, bit set = die 1).
+    LD_SM_MASK: tuple = ()
     TMA_AB_WARP_ID: int = 5
     IDLE_WARP_IDS: tuple[int, int] = (6, 7)
     TOTAL_WARPS: int = 8
@@ -841,6 +851,8 @@ class BlockScaledGroupedGemmKernel:
                 counter_ptr,
                 cutlass.Int32(0),
             )
+            if cutlass.const_expr(self.LD_SPLIT_GROUP > 0):
+                cute.arch.store(counter_ptr + 1, cutlass.Int32(0))
 
         if cutlass.const_expr(zero_extra_counters):
             extra_counters = cute.make_tensor(
@@ -1437,7 +1449,41 @@ class BlockScaledGroupedGemmKernel:
         accum_cnt_out = cutlass.Int32(0)
 
         if cutlass.const_expr(self.STATIC_SCHEDULER):
+            if cutlass.const_expr(self.LD_SPLIT_GROUP > 0):
+                raise ValueError("die-aware scheduling needs the dynamic scheduler")
             scheduler = StaticTileScheduler.create_producer(self.NUM_CTAS)
+        elif cutlass.const_expr(self.LD_SPLIT_GROUP > 0):
+            ld_split, ld_total = ld_tile_split(
+                problem.split_sizes,
+                M,
+                N,
+                K,
+                problem.groups,
+                self.LD_SPLIT_GROUP,
+                self.problem_type,
+                self.BLOCK_SIZE_M,
+                self.BLOCK_SIZE_N,
+                self.BLOCK_SIZE_K,
+                self.force_n_major,
+                self.num_n_clusters,
+                self.SWAP_AB,
+                1,
+                self.LD_MIDDLE_SPLIT,
+            )
+            scheduler = LDDynamicTileScheduler.create_producer(
+                sync.counter_ptr,
+                sync.tile_cta_bar_mbar,
+                sync.tile_id_smem_ptr,
+                sync.tile_consumer_mbar,
+                sync.tile_producer_mbar,
+                sync.cluster_cta_rank,
+                self.NUM_CTAS,
+                self.NUM_TILE_BUFFERS,
+                self.NUM_TILE_CTA_BARS,
+                sm_die(self.LD_SM_MASK),
+                ld_split,
+                ld_total,
+            )
         else:
             scheduler = DynamicTileScheduler.create_producer(
                 sync.counter_ptr,
@@ -1466,6 +1512,7 @@ class BlockScaledGroupedGemmKernel:
             problem.local_rank,
             self.schedule_world_size,
             self.SWAP_AB,
+            ALLOW_REWIND=self.LD_SPLIT_GROUP > 0,
         )
         work = visitor.get_work(tile_idx)
 
@@ -1674,6 +1721,7 @@ class BlockScaledGroupedGemmKernel:
             problem.local_rank,
             self.schedule_world_size,
             self.SWAP_AB,
+            ALLOW_REWIND=self.LD_SPLIT_GROUP > 0,
         )
         work = visitor.get_mma_work(tile_idx)
 
@@ -2092,6 +2140,7 @@ class BlockScaledGroupedGemmKernel:
             problem.local_rank,
             self.schedule_world_size,
             self.SWAP_AB,
+            ALLOW_REWIND=self.LD_SPLIT_GROUP > 0,
         )
         work = visitor.get_work(tile_idx)
         b_scale_ptr = cute.make_ptr(

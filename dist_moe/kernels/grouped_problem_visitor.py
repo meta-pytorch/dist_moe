@@ -236,6 +236,7 @@ class GroupedProblemVisitor:
         M_INTERLEAVE: cutlass.Constexpr[int],
         DIAG_N_BANDS: cutlass.Constexpr[bool] = False,
         SKIP_EMPTY_K: cutlass.Constexpr[bool] = False,
+        ALLOW_REWIND: cutlass.Constexpr[bool] = False,
     ):
         self.split_sizes = split_sizes
         self.M = M
@@ -268,6 +269,7 @@ class GroupedProblemVisitor:
         self.M_INTERLEAVE = M_INTERLEAVE
         self.DIAG_N_BANDS = DIAG_N_BANDS
         self.SKIP_EMPTY_K = SKIP_EMPTY_K
+        self.ALLOW_REWIND = ALLOW_REWIND
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values = list(extract_mlir_values(self.split_sizes))
@@ -357,6 +359,7 @@ class GroupedProblemVisitor:
             M_INTERLEAVE=self.M_INTERLEAVE,
             DIAG_N_BANDS=self.DIAG_N_BANDS,
             SKIP_EMPTY_K=self.SKIP_EMPTY_K,
+            ALLOW_REWIND=self.ALLOW_REWIND,
         )
 
     @staticmethod
@@ -380,6 +383,7 @@ class GroupedProblemVisitor:
         M_INTERLEAVE: cutlass.Constexpr[int] = 0,
         DIAG_N_BANDS: cutlass.Constexpr[bool] = False,
         SKIP_EMPTY_K: cutlass.Constexpr[bool] = False,
+        ALLOW_REWIND: cutlass.Constexpr[bool] = False,
     ) -> "GroupedProblemVisitor":
         """``SKIP_EMPTY_K`` schedules no tiles for a group with an empty
         contraction, whose output then stays untouched."""
@@ -432,10 +436,51 @@ class GroupedProblemVisitor:
             M_INTERLEAVE,
             DIAG_N_BANDS,
             SKIP_EMPTY_K,
+            ALLOW_REWIND,
         )
 
     @cute.jit
     def _advance_group_to_contain(self, tile_idx: Int32) -> None:
+        # Indices are monotonic per CTA except under die-aware scheduling
+        # (``locality.py``), where a CTA that drains its own die's range jumps
+        # back once to take the other die's leftover tiles.
+        if cutlass.const_expr(self.ALLOW_REWIND):
+            if tile_idx < self.tile_start:
+                # Rewind to expert 0 (same state as ``create``), inline so the
+                # tracer threads the attribute updates through this branch.
+                self.group_idx = Int32(0)
+                self.tile_start = Int32(0)
+                self.split_prefix = Int32(0)
+                self.m_tile_prefix = Int32(0)
+                self.n_tile_prefix = Int32(0)
+                self.scale_split_prefix = Int32(0)
+                self.m_size, self.n_size, self.k_size = _group_sizes(
+                    self.split_sizes,
+                    Int32(0),
+                    self.M,
+                    self.N,
+                    self.K,
+                    self.problem_type,
+                    self.SWAP_MN,
+                )
+                (
+                    self.num_m_tiles,
+                    self.num_n_tiles,
+                    self.num_k_tiles,
+                    rewind_tiles,
+                ) = _tile_grid(
+                    self.m_size,
+                    self.n_size,
+                    self.k_size,
+                    self.BLOCK_SIZE_M,
+                    self.BLOCK_SIZE_N,
+                    self.BLOCK_SIZE_K,
+                    self.FORCE_N_MAJOR,
+                    self.NUM_N_CLUSTERS,
+                    self.SWAP_MN,
+                    self.SKIP_EMPTY_K,
+                )
+                self.tile_end = rewind_tiles * Int32(self.M_SUBTILES)
         while tile_idx >= self.tile_end and self.group_idx < self.G:
             group_rows = Int32(self.split_sizes[self.group_idx])
             self.split_prefix += group_rows

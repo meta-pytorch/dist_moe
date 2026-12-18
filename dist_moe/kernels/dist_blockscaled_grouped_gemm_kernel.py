@@ -54,6 +54,7 @@ from .config import EPILOGUE_SUBTILE_AUTO
 from .dispatch_quant import (
     _dispatch_copy_blockscaled_work_tile,
     _dispatch_quant_fetch_group_tile_id,
+    _dispatch_quant_fetch_group_tile_id_ld,
     _dispatch_quant_tma_per_tile_wait,
     _dispatch_quantize_tile,
     _load_group_global_scale_inv,
@@ -82,6 +83,7 @@ from .swiglu_epilogue import (
     blockscaled_epilog_postprocess_store,
     STAGED_BLOCKSCALED_SWIGLU_VALUES_PER_THREAD,
 )
+from .locality import ld_split_group, sm_die
 from .tile_scheduler import (
     _FPROP,
     _get_bufidx_phase,
@@ -1240,145 +1242,338 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
             ACT_BLOCK_SIZE // self.sf_vec_size
         )
 
-        tile_idx_base = _dispatch_quant_fetch_group_tile_id(
-            mWorkCounter,
-            tile_smem_ptr,
-            quant_group,
-            quant_group_lane,
-            DISPATCH_QUANT_SYNC_BAR=self.DISPATCH_QUANT_SYNC_BAR,
-            DISPATCH_QUANT_GROUP_THREADS=self.DISPATCH_QUANT_GROUP_THREADS,
-        )
-        tile_start = cutlass.Int32(0)
-        act_tile_start = cutlass.Int32(0)
-        start_m = cutlass.Int32(0)
-        scale_start_m = cutlass.Int32(0)
-        for g in cutlass.range(G, unroll=1):
-            m_size = cutlass.Int32(split_sizes[g])
-            group_row_blocks = m_size // cutlass.Int32(self.sf_vec_size)
-            group_tiles = group_row_blocks * scheduled_work_count_per_row_block
-            group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
-            tile_end = tile_start + group_tiles
+        LD = self.LD_SPLIT_GROUP > 0
+        if cutlass.const_expr(LD):
+            # Die-aware scheduling (locality.py): items of experts
+            # [0, LD_SPLIT_GROUP) prefer die 0, the rest die 1. A group drains its
+            # own die's range first; the other die's leftovers can belong to an
+            # earlier expert, so the forward group walk restarts until done.
+            ld_die = sm_die(self.LD_SM_MASK)
+            ld_group = ld_split_group(
+                split_sizes, G, self.LD_SPLIT_GROUP, self.LD_MIDDLE_SPLIT
+            )
+            ld_split = cutlass.Int32(0)
+            ld_total = cutlass.Int32(0)
+            for lg in cutlass.range(G, unroll=1):
+                lg_items = (
+                    cutlass.Int32(split_sizes[lg]) // cutlass.Int32(self.sf_vec_size)
+                ) * scheduled_work_count_per_row_block
+                if lg < ld_group:
+                    ld_split += lg_items
+                ld_total += lg_items
+            tile_idx_base = _dispatch_quant_fetch_group_tile_id_ld(
+                mWorkCounter,
+                tile_smem_ptr,
+                quant_group,
+                quant_group_lane,
+                ld_die,
+                ld_split,
+                ld_total,
+                DISPATCH_QUANT_SYNC_BAR=self.DISPATCH_QUANT_SYNC_BAR,
+                DISPATCH_QUANT_GROUP_THREADS=self.DISPATCH_QUANT_GROUP_THREADS,
+            )
+            tile_start = cutlass.Int32(0)
+            act_tile_start = cutlass.Int32(0)
+            start_m = cutlass.Int32(0)
+            scale_start_m = cutlass.Int32(0)
+            ld_more = cutlass.Boolean(True)
+            while ld_more:
+                tile_start = cutlass.Int32(0)
+                act_tile_start = cutlass.Int32(0)
+                start_m = cutlass.Int32(0)
+                scale_start_m = cutlass.Int32(0)
+                for g in cutlass.range(G, unroll=1):
+                    m_size = cutlass.Int32(split_sizes[g])
+                    group_row_blocks = m_size // cutlass.Int32(self.sf_vec_size)
+                    group_tiles = group_row_blocks * scheduled_work_count_per_row_block
+                    group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
+                    tile_end = tile_start + group_tiles
 
-            while (tile_idx_base >= tile_start) and (tile_idx_base < tile_end):
-                local_tile = tile_idx_base - tile_start
-                local_row_block = local_tile // scheduled_work_count_per_row_block
-                scheduled_col_work_idx = (
-                    local_tile - local_row_block * scheduled_work_count_per_row_block
-                )
-                first_quant_col_tile = scheduled_col_work_idx * cutlass.Int32(
-                    quant_col_tiles_per_work
-                )
-                # Reuse the consumer's per-rank token-axis rotation so the
-                # gather produces activation tiles in the TMA's request order.
-                # The token axis is kernel-M normally and kernel-N under
-                # SWAP_AB; group_act_tiles is that axis' tile count here.
-                token_off = _remap_m_tile_idx(
-                    cutlass.Int32(0),
-                    group_act_tiles,
-                    local_rank,
-                    self.schedule_world_size,
-                )
-                local_row_block = (
-                    local_row_block + token_off * cutlass.Int32(row_blocks_per_act_tile)
-                ) % group_row_blocks
-                first_scale_col = first_quant_col_tile * cutlass.Int32(
-                    self.DISPATCH_QUANT_SCALE_COLS_PER_TILE
-                )
-                completed_quant_col_tiles = min(
-                    cutlass.Int32(quant_col_tiles_per_work),
-                    quant_col_tile_count - first_quant_col_tile,
-                )
-                row_block = start_m // cutlass.Int32(self.sf_vec_size) + local_row_block
-                row_start = start_m + local_row_block * cutlass.Int32(self.sf_vec_size)
-                row_scale_start = blockscaled_scale_row_start(
-                    scale_start_m,
-                    local_row_block * cutlass.Int32(self.sf_vec_size),
-                    self.SWAP_AB,
-                    self.BLOCK_SIZE_N,
-                )
-                act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
-                    row_blocks_per_act_tile
-                )
+                    while (tile_idx_base >= tile_start) and (tile_idx_base < tile_end):
+                        local_tile = tile_idx_base - tile_start
+                        local_row_block = (
+                            local_tile // scheduled_work_count_per_row_block
+                        )
+                        scheduled_col_work_idx = (
+                            local_tile
+                            - local_row_block * scheduled_work_count_per_row_block
+                        )
+                        first_quant_col_tile = scheduled_col_work_idx * cutlass.Int32(
+                            quant_col_tiles_per_work
+                        )
+                        # Reuse the consumer's per-rank token-axis rotation so the
+                        # gather produces activation tiles in the TMA's request order.
+                        # The token axis is kernel-M normally and kernel-N under
+                        # SWAP_AB; group_act_tiles is that axis' tile count here.
+                        token_off = _remap_m_tile_idx(
+                            cutlass.Int32(0),
+                            group_act_tiles,
+                            local_rank,
+                            self.schedule_world_size,
+                        )
+                        local_row_block = (
+                            local_row_block
+                            + token_off * cutlass.Int32(row_blocks_per_act_tile)
+                        ) % group_row_blocks
+                        first_scale_col = first_quant_col_tile * cutlass.Int32(
+                            self.DISPATCH_QUANT_SCALE_COLS_PER_TILE
+                        )
+                        completed_quant_col_tiles = min(
+                            cutlass.Int32(quant_col_tiles_per_work),
+                            quant_col_tile_count - first_quant_col_tile,
+                        )
+                        row_block = (
+                            start_m // cutlass.Int32(self.sf_vec_size) + local_row_block
+                        )
+                        row_start = start_m + local_row_block * cutlass.Int32(
+                            self.sf_vec_size
+                        )
+                        row_scale_start = blockscaled_scale_row_start(
+                            scale_start_m,
+                            local_row_block * cutlass.Int32(self.sf_vec_size),
+                            self.SWAP_AB,
+                            self.BLOCK_SIZE_N,
+                        )
+                        act_tile_slot = (
+                            act_tile_start
+                            + local_row_block // cutlass.Int32(row_blocks_per_act_tile)
+                        )
 
-                if cutlass.const_expr(self.blockscaled_dispatch):
-                    gather_ptrs = dispatch_ptr_smem_ptr + quant_group * cutlass.Int32(
+                        if cutlass.const_expr(self.blockscaled_dispatch):
+                            gather_ptrs = (
+                                dispatch_ptr_smem_ptr
+                                + quant_group * cutlass.Int32(self.sf_vec_size)
+                            )
+                            if quant_group_lane < cutlass.Int32(self.sf_vec_size):
+                                cute.arch.store(
+                                    gather_ptrs + quant_group_lane,
+                                    mGatherPtrs[row_start + quant_group_lane],
+                                    ss="cta",
+                                )
+                            cute.arch.barrier(
+                                barrier_id=self.DISPATCH_QUANT_SYNC_BAR + quant_group,
+                                number_of_threads=self.DISPATCH_QUANT_GROUP_THREADS,
+                            )
+                            _dispatch_copy_blockscaled_work_tile(
+                                gather_ptrs,
+                                mRowQWords,
+                                mRowScale,
+                                mRowGlobalScaleInv,
+                                row_start,
+                                row_scale_start,
+                                first_scale_col,
+                                K,
+                                quant_group_lane,
+                                self.DISPATCH_QUANT_GROUP_THREADS,
+                                self.DISPATCH_QUANT_SCALE_COLS_PER_TILE
+                                * quant_col_tiles_per_work,
+                                self.DISPATCH_BLOCKSCALED_COPY_PREFETCH,
+                                use_global_scale_inv,
+                                DISPATCH_QUANT_QDATA_ELEMS_PER_WORD=self.DISPATCH_QUANT_QDATA_ELEMS_PER_WORD,
+                                DISPATCH_QUANT_SCALE_COLS_PER_TILE=self.DISPATCH_QUANT_SCALE_COLS_PER_TILE,
+                                VECTOR_DISPATCH_SCALE_COPY=self.VECTOR_DISPATCH_SCALE_COPY,
+                                sf_vec_size=self.sf_vec_size,
+                            )
+                        else:
+                            col_block = (
+                                first_scale_col
+                                + warp_in_quant_group
+                                * cutlass.Int32(self.DISPATCH_QUANT_SCALE_COLS_PER_WARP)
+                            )
+                            if col_block < col_scale_cols:
+                                _dispatch_quantize_tile(
+                                    params_from_kernel(DispatchQuantParams, self),
+                                    warp_lane,
+                                    mGatherPtrs,
+                                    None,
+                                    mRowQWords,
+                                    mRowScale,
+                                    mColQWords,
+                                    mColScale,
+                                    row_start,
+                                    row_scale_start,
+                                    row_block,
+                                    col_block,
+                                    row_blocks_total,
+                                    K,
+                                )
+
+                        self._dispatch_quant_signal_group_tile_done(
+                            mDoneCounter,
+                            act_tile_slot,
+                            quant_group,
+                            quant_group_lane,
+                            completed_quant_col_tiles,
+                        )
+
+                        tile_idx_base = _dispatch_quant_fetch_group_tile_id_ld(
+                            mWorkCounter,
+                            tile_smem_ptr,
+                            quant_group,
+                            quant_group_lane,
+                            ld_die,
+                            ld_split,
+                            ld_total,
+                            DISPATCH_QUANT_SYNC_BAR=self.DISPATCH_QUANT_SYNC_BAR,
+                            DISPATCH_QUANT_GROUP_THREADS=self.DISPATCH_QUANT_GROUP_THREADS,
+                        )
+
+                    start_m += m_size
+                    scale_start_m = advance_blockscaled_scale_start(
+                        scale_start_m, m_size, self.SWAP_AB, self.BLOCK_SIZE_N
+                    )
+                    act_tile_start += group_act_tiles
+                    tile_start = tile_end
+                ld_more = tile_idx_base < ld_total
+        else:
+            tile_idx_base = _dispatch_quant_fetch_group_tile_id(
+                mWorkCounter,
+                tile_smem_ptr,
+                quant_group,
+                quant_group_lane,
+                DISPATCH_QUANT_SYNC_BAR=self.DISPATCH_QUANT_SYNC_BAR,
+                DISPATCH_QUANT_GROUP_THREADS=self.DISPATCH_QUANT_GROUP_THREADS,
+            )
+            tile_start = cutlass.Int32(0)
+            act_tile_start = cutlass.Int32(0)
+            start_m = cutlass.Int32(0)
+            scale_start_m = cutlass.Int32(0)
+            for g in cutlass.range(G, unroll=1):
+                m_size = cutlass.Int32(split_sizes[g])
+                group_row_blocks = m_size // cutlass.Int32(self.sf_vec_size)
+                group_tiles = group_row_blocks * scheduled_work_count_per_row_block
+                group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
+                tile_end = tile_start + group_tiles
+
+                while (tile_idx_base >= tile_start) and (tile_idx_base < tile_end):
+                    local_tile = tile_idx_base - tile_start
+                    local_row_block = local_tile // scheduled_work_count_per_row_block
+                    scheduled_col_work_idx = (
+                        local_tile
+                        - local_row_block * scheduled_work_count_per_row_block
+                    )
+                    first_quant_col_tile = scheduled_col_work_idx * cutlass.Int32(
+                        quant_col_tiles_per_work
+                    )
+                    # Reuse the consumer's per-rank token-axis rotation so the
+                    # gather produces activation tiles in the TMA's request order.
+                    # The token axis is kernel-M normally and kernel-N under
+                    # SWAP_AB; group_act_tiles is that axis' tile count here.
+                    token_off = _remap_m_tile_idx(
+                        cutlass.Int32(0),
+                        group_act_tiles,
+                        local_rank,
+                        self.schedule_world_size,
+                    )
+                    local_row_block = (
+                        local_row_block
+                        + token_off * cutlass.Int32(row_blocks_per_act_tile)
+                    ) % group_row_blocks
+                    first_scale_col = first_quant_col_tile * cutlass.Int32(
+                        self.DISPATCH_QUANT_SCALE_COLS_PER_TILE
+                    )
+                    completed_quant_col_tiles = min(
+                        cutlass.Int32(quant_col_tiles_per_work),
+                        quant_col_tile_count - first_quant_col_tile,
+                    )
+                    row_block = (
+                        start_m // cutlass.Int32(self.sf_vec_size) + local_row_block
+                    )
+                    row_start = start_m + local_row_block * cutlass.Int32(
                         self.sf_vec_size
                     )
-                    if quant_group_lane < cutlass.Int32(self.sf_vec_size):
-                        cute.arch.store(
-                            gather_ptrs + quant_group_lane,
-                            mGatherPtrs[row_start + quant_group_lane],
-                            ss="cta",
+                    row_scale_start = blockscaled_scale_row_start(
+                        scale_start_m,
+                        local_row_block * cutlass.Int32(self.sf_vec_size),
+                        self.SWAP_AB,
+                        self.BLOCK_SIZE_N,
+                    )
+                    act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
+                        row_blocks_per_act_tile
+                    )
+
+                    if cutlass.const_expr(self.blockscaled_dispatch):
+                        gather_ptrs = (
+                            dispatch_ptr_smem_ptr
+                            + quant_group * cutlass.Int32(self.sf_vec_size)
                         )
-                    cute.arch.barrier(
-                        barrier_id=self.DISPATCH_QUANT_SYNC_BAR + quant_group,
-                        number_of_threads=self.DISPATCH_QUANT_GROUP_THREADS,
-                    )
-                    _dispatch_copy_blockscaled_work_tile(
-                        gather_ptrs,
-                        mRowQWords,
-                        mRowScale,
-                        mRowGlobalScaleInv,
-                        row_start,
-                        row_scale_start,
-                        first_scale_col,
-                        K,
-                        quant_group_lane,
-                        self.DISPATCH_QUANT_GROUP_THREADS,
-                        self.DISPATCH_QUANT_SCALE_COLS_PER_TILE
-                        * quant_col_tiles_per_work,
-                        self.DISPATCH_BLOCKSCALED_COPY_PREFETCH,
-                        use_global_scale_inv,
-                        DISPATCH_QUANT_QDATA_ELEMS_PER_WORD=self.DISPATCH_QUANT_QDATA_ELEMS_PER_WORD,
-                        DISPATCH_QUANT_SCALE_COLS_PER_TILE=self.DISPATCH_QUANT_SCALE_COLS_PER_TILE,
-                        VECTOR_DISPATCH_SCALE_COPY=self.VECTOR_DISPATCH_SCALE_COPY,
-                        sf_vec_size=self.sf_vec_size,
-                    )
-                else:
-                    col_block = first_scale_col + warp_in_quant_group * cutlass.Int32(
-                        self.DISPATCH_QUANT_SCALE_COLS_PER_WARP
-                    )
-                    if col_block < col_scale_cols:
-                        _dispatch_quantize_tile(
-                            params_from_kernel(DispatchQuantParams, self),
-                            warp_lane,
-                            mGatherPtrs,
-                            None,
+                        if quant_group_lane < cutlass.Int32(self.sf_vec_size):
+                            cute.arch.store(
+                                gather_ptrs + quant_group_lane,
+                                mGatherPtrs[row_start + quant_group_lane],
+                                ss="cta",
+                            )
+                        cute.arch.barrier(
+                            barrier_id=self.DISPATCH_QUANT_SYNC_BAR + quant_group,
+                            number_of_threads=self.DISPATCH_QUANT_GROUP_THREADS,
+                        )
+                        _dispatch_copy_blockscaled_work_tile(
+                            gather_ptrs,
                             mRowQWords,
                             mRowScale,
-                            mColQWords,
-                            mColScale,
+                            mRowGlobalScaleInv,
                             row_start,
                             row_scale_start,
-                            row_block,
-                            col_block,
-                            row_blocks_total,
+                            first_scale_col,
                             K,
+                            quant_group_lane,
+                            self.DISPATCH_QUANT_GROUP_THREADS,
+                            self.DISPATCH_QUANT_SCALE_COLS_PER_TILE
+                            * quant_col_tiles_per_work,
+                            self.DISPATCH_BLOCKSCALED_COPY_PREFETCH,
+                            use_global_scale_inv,
+                            DISPATCH_QUANT_QDATA_ELEMS_PER_WORD=self.DISPATCH_QUANT_QDATA_ELEMS_PER_WORD,
+                            DISPATCH_QUANT_SCALE_COLS_PER_TILE=self.DISPATCH_QUANT_SCALE_COLS_PER_TILE,
+                            VECTOR_DISPATCH_SCALE_COPY=self.VECTOR_DISPATCH_SCALE_COPY,
+                            sf_vec_size=self.sf_vec_size,
                         )
+                    else:
+                        col_block = (
+                            first_scale_col
+                            + warp_in_quant_group
+                            * cutlass.Int32(self.DISPATCH_QUANT_SCALE_COLS_PER_WARP)
+                        )
+                        if col_block < col_scale_cols:
+                            _dispatch_quantize_tile(
+                                params_from_kernel(DispatchQuantParams, self),
+                                warp_lane,
+                                mGatherPtrs,
+                                None,
+                                mRowQWords,
+                                mRowScale,
+                                mColQWords,
+                                mColScale,
+                                row_start,
+                                row_scale_start,
+                                row_block,
+                                col_block,
+                                row_blocks_total,
+                                K,
+                            )
 
-                self._dispatch_quant_signal_group_tile_done(
-                    mDoneCounter,
-                    act_tile_slot,
-                    quant_group,
-                    quant_group_lane,
-                    completed_quant_col_tiles,
+                    self._dispatch_quant_signal_group_tile_done(
+                        mDoneCounter,
+                        act_tile_slot,
+                        quant_group,
+                        quant_group_lane,
+                        completed_quant_col_tiles,
+                    )
+
+                    tile_idx_base = _dispatch_quant_fetch_group_tile_id(
+                        mWorkCounter,
+                        tile_smem_ptr,
+                        quant_group,
+                        quant_group_lane,
+                        DISPATCH_QUANT_SYNC_BAR=self.DISPATCH_QUANT_SYNC_BAR,
+                        DISPATCH_QUANT_GROUP_THREADS=self.DISPATCH_QUANT_GROUP_THREADS,
+                    )
+
+                start_m += m_size
+                scale_start_m = advance_blockscaled_scale_start(
+                    scale_start_m, m_size, self.SWAP_AB, self.BLOCK_SIZE_N
                 )
-
-                tile_idx_base = _dispatch_quant_fetch_group_tile_id(
-                    mWorkCounter,
-                    tile_smem_ptr,
-                    quant_group,
-                    quant_group_lane,
-                    DISPATCH_QUANT_SYNC_BAR=self.DISPATCH_QUANT_SYNC_BAR,
-                    DISPATCH_QUANT_GROUP_THREADS=self.DISPATCH_QUANT_GROUP_THREADS,
-                )
-
-            start_m += m_size
-            scale_start_m = advance_blockscaled_scale_start(
-                scale_start_m, m_size, self.SWAP_AB, self.BLOCK_SIZE_N
-            )
-            act_tile_start += group_act_tiles
-            tile_start = tile_end
+                act_tile_start += group_act_tiles
+                tile_start = tile_end
 
     def _tma_weights_ahead_enabled(self) -> bool:
         # DISPATCH only: there the per-tile hook waits on the quant gather,
@@ -1674,6 +1869,7 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
             local_rank,
             self.schedule_world_size,
             self.SWAP_AB,
+            ALLOW_REWIND=self.LD_SPLIT_GROUP > 0,
         )
         work = visitor.get_work(tile_idx)
 

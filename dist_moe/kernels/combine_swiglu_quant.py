@@ -40,6 +40,7 @@ from .params import (
     ceil_div,
     CombineSwigluQuantParams,
 )
+from .locality import ld_fetch_warp_tile_batch, ld_split_group, sm_die
 from .tile_scheduler import (
     advance_blockscaled_scale_start,
     blockscaled_scale_row_start,
@@ -639,93 +640,216 @@ def _combine_swiglu_fwd_quant_producer_body(
         ACT_BLOCK_SIZE // params.sf_vec_size
     )
 
-    tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
-        mWorkCounter,
-        warp_lane,
-        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
-    )
-    tile_idx = tile_idx_base
-    tile_batch_end = tile_idx_base + cutlass.Int32(
-        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
-    )
-    tile_start = cutlass.Int32(0)
-    act_tile_start = cutlass.Int32(0)
-    start_m = cutlass.Int32(0)
-    scale_start_m = cutlass.Int32(0)
-    for g in cutlass.range(G, unroll=1):
-        m_size = cutlass.Int32(split_sizes[g])
-        group_row_blocks = m_size // cutlass.Int32(params.sf_vec_size)
-        group_tiles = group_row_blocks * col_work_tiles
-        group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
-        tile_end = tile_start + group_tiles
-
-        while (tile_idx >= tile_start) and (tile_idx < tile_end):
-            local_tile = tile_idx - tile_start
-            local_row_block = local_tile // col_work_tiles
-            col_work_tile = local_tile - local_row_block * col_work_tiles
-            token_off = _remap_m_tile_idx(
-                cutlass.Int32(0),
-                group_act_tiles,
-                local_rank,
-                params.schedule_world_size,
-            )
-            local_row_block = (
-                local_row_block + token_off * cutlass.Int32(row_blocks_per_act_tile)
-            ) % group_row_blocks
-            col_first_block = col_work_tile * cutlass.Int32(
-                params.COMBINE_SWIGLU_FWD_SCALE_COLS_PER_TILE
-            )
-            row_block = start_m // cutlass.Int32(params.sf_vec_size) + local_row_block
-            row_start = start_m + local_row_block * cutlass.Int32(params.sf_vec_size)
-            row_scale_start = blockscaled_scale_row_start(
-                scale_start_m,
-                local_row_block * cutlass.Int32(params.sf_vec_size),
-                params.SWAP_AB,
-                params.BLOCK_SIZE_N,
-            )
-            act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
-                row_blocks_per_act_tile
-            )
-
-            col_block = col_first_block
-            if col_block < col_scale_cols:
-                _combine_swiglu_fwd_quantize_tile(
-                    params,
-                    warp_lane,
-                    mDoneCounter,
-                    mFwdX,
-                    mFwdY,
-                    mRowQWords,
-                    mRowScale,
-                    mColQWords,
-                    mColScale,
-                    act_tile_slot,
-                    row_start,
-                    row_scale_start,
-                    row_block,
-                    col_block,
-                    row_blocks_total,
-                    K,
-                )
-
-            tile_idx += cutlass.Int32(1)
-            if tile_idx == tile_batch_end:
-                tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
-                    mWorkCounter,
-                    warp_lane,
-                    params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
-                )
-                tile_idx = tile_idx_base
-                tile_batch_end = tile_idx_base + cutlass.Int32(
-                    params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
-                )
-
-        start_m += m_size
-        scale_start_m = advance_blockscaled_scale_start(
-            scale_start_m, m_size, params.SWAP_AB, params.BLOCK_SIZE_N
+    LD = params.LD_SPLIT_GROUP > 0
+    if cutlass.const_expr(LD):
+        # Die-aware scheduling (locality.py): items of experts
+        # [0, LD_SPLIT_GROUP) prefer die 0, the rest die 1. A warp drains its own
+        # die's range first; taking the other die's leftovers can jump back to
+        # an earlier expert, so the forward group walk restarts until done.
+        ld_die = sm_die(params.LD_SM_MASK)
+        ld_group = ld_split_group(
+            split_sizes, G, params.LD_SPLIT_GROUP, params.LD_MIDDLE_SPLIT
         )
-        act_tile_start += group_act_tiles
-        tile_start = tile_end
+        ld_split = cutlass.Int32(0)
+        ld_total = cutlass.Int32(0)
+        for lg in cutlass.range(G, unroll=1):
+            lg_items = (
+                cutlass.Int32(split_sizes[lg]) // cutlass.Int32(params.sf_vec_size)
+            ) * col_work_tiles
+            if lg < ld_group:
+                ld_split += lg_items
+            ld_total += lg_items
+        tile_idx, tile_batch_end = ld_fetch_warp_tile_batch(
+            mWorkCounter,
+            warp_lane,
+            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+            ld_die,
+            ld_split,
+            ld_total,
+        )
+        tile_idx_base = tile_idx
+        tile_start = cutlass.Int32(0)
+        act_tile_start = cutlass.Int32(0)
+        start_m = cutlass.Int32(0)
+        scale_start_m = cutlass.Int32(0)
+        ld_more = cutlass.Boolean(True)
+        while ld_more:
+            tile_start = cutlass.Int32(0)
+            act_tile_start = cutlass.Int32(0)
+            start_m = cutlass.Int32(0)
+            scale_start_m = cutlass.Int32(0)
+            for g in cutlass.range(G, unroll=1):
+                m_size = cutlass.Int32(split_sizes[g])
+                group_row_blocks = m_size // cutlass.Int32(params.sf_vec_size)
+                group_tiles = group_row_blocks * col_work_tiles
+                group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
+                tile_end = tile_start + group_tiles
+
+                while (tile_idx >= tile_start) and (tile_idx < tile_end):
+                    local_tile = tile_idx - tile_start
+                    local_row_block = local_tile // col_work_tiles
+                    col_work_tile = local_tile - local_row_block * col_work_tiles
+                    token_off = _remap_m_tile_idx(
+                        cutlass.Int32(0),
+                        group_act_tiles,
+                        local_rank,
+                        params.schedule_world_size,
+                    )
+                    local_row_block = (
+                        local_row_block
+                        + token_off * cutlass.Int32(row_blocks_per_act_tile)
+                    ) % group_row_blocks
+                    col_first_block = col_work_tile * cutlass.Int32(
+                        params.COMBINE_SWIGLU_FWD_SCALE_COLS_PER_TILE
+                    )
+                    row_block = (
+                        start_m // cutlass.Int32(params.sf_vec_size) + local_row_block
+                    )
+                    row_start = start_m + local_row_block * cutlass.Int32(
+                        params.sf_vec_size
+                    )
+                    row_scale_start = blockscaled_scale_row_start(
+                        scale_start_m,
+                        local_row_block * cutlass.Int32(params.sf_vec_size),
+                        params.SWAP_AB,
+                        params.BLOCK_SIZE_N,
+                    )
+                    act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
+                        row_blocks_per_act_tile
+                    )
+
+                    col_block = col_first_block
+                    if col_block < col_scale_cols:
+                        _combine_swiglu_fwd_quantize_tile(
+                            params,
+                            warp_lane,
+                            mDoneCounter,
+                            mFwdX,
+                            mFwdY,
+                            mRowQWords,
+                            mRowScale,
+                            mColQWords,
+                            mColScale,
+                            act_tile_slot,
+                            row_start,
+                            row_scale_start,
+                            row_block,
+                            col_block,
+                            row_blocks_total,
+                            K,
+                        )
+
+                    tile_idx += cutlass.Int32(1)
+                    if tile_idx == tile_batch_end:
+                        tile_idx, tile_batch_end = ld_fetch_warp_tile_batch(
+                            mWorkCounter,
+                            warp_lane,
+                            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+                            ld_die,
+                            ld_split,
+                            ld_total,
+                        )
+                        tile_idx_base = tile_idx
+
+                start_m += m_size
+                scale_start_m = advance_blockscaled_scale_start(
+                    scale_start_m, m_size, params.SWAP_AB, params.BLOCK_SIZE_N
+                )
+                act_tile_start += group_act_tiles
+                tile_start = tile_end
+            ld_more = tile_idx < ld_total
+    else:
+        tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
+            mWorkCounter,
+            warp_lane,
+            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+        )
+        tile_idx = tile_idx_base
+        tile_batch_end = tile_idx_base + cutlass.Int32(
+            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
+        )
+        tile_start = cutlass.Int32(0)
+        act_tile_start = cutlass.Int32(0)
+        start_m = cutlass.Int32(0)
+        scale_start_m = cutlass.Int32(0)
+        for g in cutlass.range(G, unroll=1):
+            m_size = cutlass.Int32(split_sizes[g])
+            group_row_blocks = m_size // cutlass.Int32(params.sf_vec_size)
+            group_tiles = group_row_blocks * col_work_tiles
+            group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
+            tile_end = tile_start + group_tiles
+
+            while (tile_idx >= tile_start) and (tile_idx < tile_end):
+                local_tile = tile_idx - tile_start
+                local_row_block = local_tile // col_work_tiles
+                col_work_tile = local_tile - local_row_block * col_work_tiles
+                token_off = _remap_m_tile_idx(
+                    cutlass.Int32(0),
+                    group_act_tiles,
+                    local_rank,
+                    params.schedule_world_size,
+                )
+                local_row_block = (
+                    local_row_block + token_off * cutlass.Int32(row_blocks_per_act_tile)
+                ) % group_row_blocks
+                col_first_block = col_work_tile * cutlass.Int32(
+                    params.COMBINE_SWIGLU_FWD_SCALE_COLS_PER_TILE
+                )
+                row_block = (
+                    start_m // cutlass.Int32(params.sf_vec_size) + local_row_block
+                )
+                row_start = start_m + local_row_block * cutlass.Int32(
+                    params.sf_vec_size
+                )
+                row_scale_start = blockscaled_scale_row_start(
+                    scale_start_m,
+                    local_row_block * cutlass.Int32(params.sf_vec_size),
+                    params.SWAP_AB,
+                    params.BLOCK_SIZE_N,
+                )
+                act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
+                    row_blocks_per_act_tile
+                )
+
+                col_block = col_first_block
+                if col_block < col_scale_cols:
+                    _combine_swiglu_fwd_quantize_tile(
+                        params,
+                        warp_lane,
+                        mDoneCounter,
+                        mFwdX,
+                        mFwdY,
+                        mRowQWords,
+                        mRowScale,
+                        mColQWords,
+                        mColScale,
+                        act_tile_slot,
+                        row_start,
+                        row_scale_start,
+                        row_block,
+                        col_block,
+                        row_blocks_total,
+                        K,
+                    )
+
+                tile_idx += cutlass.Int32(1)
+                if tile_idx == tile_batch_end:
+                    tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
+                        mWorkCounter,
+                        warp_lane,
+                        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+                    )
+                    tile_idx = tile_idx_base
+                    tile_batch_end = tile_idx_base + cutlass.Int32(
+                        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
+                    )
+
+            start_m += m_size
+            scale_start_m = advance_blockscaled_scale_start(
+                scale_start_m, m_size, params.SWAP_AB, params.BLOCK_SIZE_N
+            )
+            act_tile_start += group_act_tiles
+            tile_start = tile_end
 
 
 @cute.jit
@@ -775,90 +899,209 @@ def _combine_swiglu_bwd_quant_producer_body(
         ACT_BLOCK_SIZE // params.sf_vec_size
     )
 
-    tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
-        mWorkCounter,
-        warp_lane,
-        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
-    )
-    tile_idx = tile_idx_base
-    tile_batch_end = tile_idx_base + cutlass.Int32(
-        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
-    )
-    tile_start = cutlass.Int32(0)
-    act_tile_start = cutlass.Int32(0)
-    start_m = cutlass.Int32(0)
-    for g in cutlass.range(G, unroll=1):
-        m_size = cutlass.Int32(split_sizes[g])
-        group_row_blocks = m_size // cutlass.Int32(params.sf_vec_size)
-        group_tiles = group_row_blocks * col_work_tiles
-        group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
-        tile_end = tile_start + group_tiles
+    LD = params.LD_SPLIT_GROUP > 0
+    if cutlass.const_expr(LD):
+        # Die-aware scheduling (locality.py): items of experts
+        # [0, LD_SPLIT_GROUP) prefer die 0, the rest die 1. A warp drains its own
+        # die's range first; taking the other die's leftovers can jump back to
+        # an earlier expert, so the forward group walk restarts until done.
+        ld_die = sm_die(params.LD_SM_MASK)
+        ld_group = ld_split_group(
+            split_sizes, G, params.LD_SPLIT_GROUP, params.LD_MIDDLE_SPLIT
+        )
+        ld_split = cutlass.Int32(0)
+        ld_total = cutlass.Int32(0)
+        for lg in cutlass.range(G, unroll=1):
+            lg_items = (
+                cutlass.Int32(split_sizes[lg]) // cutlass.Int32(params.sf_vec_size)
+            ) * col_work_tiles
+            if lg < ld_group:
+                ld_split += lg_items
+            ld_total += lg_items
+        tile_idx, tile_batch_end = ld_fetch_warp_tile_batch(
+            mWorkCounter,
+            warp_lane,
+            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+            ld_die,
+            ld_split,
+            ld_total,
+        )
+        tile_idx_base = tile_idx
+        tile_start = cutlass.Int32(0)
+        act_tile_start = cutlass.Int32(0)
+        start_m = cutlass.Int32(0)
+        ld_more = cutlass.Boolean(True)
+        while ld_more:
+            tile_start = cutlass.Int32(0)
+            act_tile_start = cutlass.Int32(0)
+            start_m = cutlass.Int32(0)
+            for g in cutlass.range(G, unroll=1):
+                m_size = cutlass.Int32(split_sizes[g])
+                group_row_blocks = m_size // cutlass.Int32(params.sf_vec_size)
+                group_tiles = group_row_blocks * col_work_tiles
+                group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
+                tile_end = tile_start + group_tiles
 
-        while (tile_idx >= tile_start) and (tile_idx < tile_end):
-            local_tile = tile_idx - tile_start
-            local_row_block = local_tile // col_work_tiles
-            col_work_tile = local_tile - local_row_block * col_work_tiles
-            token_off = _remap_m_tile_idx(
-                cutlass.Int32(0),
-                group_act_tiles,
-                local_rank,
-                params.schedule_world_size,
-            )
-            local_row_block = (
-                local_row_block + token_off * cutlass.Int32(row_blocks_per_act_tile)
-            ) % group_row_blocks
-            col_first_block = col_work_tile * cutlass.Int32(
-                params.COMBINE_SWIGLU_BWD_SCALE_COLS_PER_TILE
-            )
-            row_block = start_m // cutlass.Int32(params.sf_vec_size) + local_row_block
-            row_start = start_m + local_row_block * cutlass.Int32(params.sf_vec_size)
-            act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
-                row_blocks_per_act_tile
-            )
-
-            col_block = col_first_block
-            if col_block < source_scale_cols:
-                _combine_swiglu_bwd_quantize_tile(
-                    params,
-                    warp_lane,
-                    mDoneCounter,
-                    mDz,
-                    mH1,
-                    mRowQWords,
-                    mRowScale,
-                    mDxyColQWords,
-                    mDxyColScale,
-                    act_tile_slot,
-                    row_start,
-                    row_block,
-                    col_block,
-                    row_blocks_total,
-                    K,
-                    mScatter,
-                )
-                if cutlass.const_expr(signal_col_tile_done):
-                    _mega_combine_quant_signal_col_tile_done(
-                        mDoneCounter,
-                        col_done_counter_offset,
-                        g * col_work_tiles + col_work_tile,
-                        warp_lane,
+                while (tile_idx >= tile_start) and (tile_idx < tile_end):
+                    local_tile = tile_idx - tile_start
+                    local_row_block = local_tile // col_work_tiles
+                    col_work_tile = local_tile - local_row_block * col_work_tiles
+                    token_off = _remap_m_tile_idx(
+                        cutlass.Int32(0),
+                        group_act_tiles,
+                        local_rank,
+                        params.schedule_world_size,
+                    )
+                    local_row_block = (
+                        local_row_block
+                        + token_off * cutlass.Int32(row_blocks_per_act_tile)
+                    ) % group_row_blocks
+                    col_first_block = col_work_tile * cutlass.Int32(
+                        params.COMBINE_SWIGLU_BWD_SCALE_COLS_PER_TILE
+                    )
+                    row_block = (
+                        start_m // cutlass.Int32(params.sf_vec_size) + local_row_block
+                    )
+                    row_start = start_m + local_row_block * cutlass.Int32(
+                        params.sf_vec_size
+                    )
+                    act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
+                        row_blocks_per_act_tile
                     )
 
-            tile_idx += cutlass.Int32(1)
-            if tile_idx == tile_batch_end:
-                tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
-                    mWorkCounter,
-                    warp_lane,
-                    params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+                    col_block = col_first_block
+                    if col_block < source_scale_cols:
+                        _combine_swiglu_bwd_quantize_tile(
+                            params,
+                            warp_lane,
+                            mDoneCounter,
+                            mDz,
+                            mH1,
+                            mRowQWords,
+                            mRowScale,
+                            mDxyColQWords,
+                            mDxyColScale,
+                            act_tile_slot,
+                            row_start,
+                            row_block,
+                            col_block,
+                            row_blocks_total,
+                            K,
+                            mScatter,
+                        )
+                        if cutlass.const_expr(signal_col_tile_done):
+                            _mega_combine_quant_signal_col_tile_done(
+                                mDoneCounter,
+                                col_done_counter_offset,
+                                g * col_work_tiles + col_work_tile,
+                                warp_lane,
+                            )
+
+                    tile_idx += cutlass.Int32(1)
+                    if tile_idx == tile_batch_end:
+                        tile_idx, tile_batch_end = ld_fetch_warp_tile_batch(
+                            mWorkCounter,
+                            warp_lane,
+                            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+                            ld_die,
+                            ld_split,
+                            ld_total,
+                        )
+                        tile_idx_base = tile_idx
+
+                start_m += m_size
+                act_tile_start += group_act_tiles
+                tile_start = tile_end
+            ld_more = tile_idx < ld_total
+    else:
+        tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
+            mWorkCounter,
+            warp_lane,
+            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+        )
+        tile_idx = tile_idx_base
+        tile_batch_end = tile_idx_base + cutlass.Int32(
+            params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
+        )
+        tile_start = cutlass.Int32(0)
+        act_tile_start = cutlass.Int32(0)
+        start_m = cutlass.Int32(0)
+        for g in cutlass.range(G, unroll=1):
+            m_size = cutlass.Int32(split_sizes[g])
+            group_row_blocks = m_size // cutlass.Int32(params.sf_vec_size)
+            group_tiles = group_row_blocks * col_work_tiles
+            group_act_tiles = ceil_div(m_size, cutlass.Int32(ACT_BLOCK_SIZE))
+            tile_end = tile_start + group_tiles
+
+            while (tile_idx >= tile_start) and (tile_idx < tile_end):
+                local_tile = tile_idx - tile_start
+                local_row_block = local_tile // col_work_tiles
+                col_work_tile = local_tile - local_row_block * col_work_tiles
+                token_off = _remap_m_tile_idx(
+                    cutlass.Int32(0),
+                    group_act_tiles,
+                    local_rank,
+                    params.schedule_world_size,
                 )
-                tile_idx = tile_idx_base
-                tile_batch_end = tile_idx_base + cutlass.Int32(
-                    params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
+                local_row_block = (
+                    local_row_block + token_off * cutlass.Int32(row_blocks_per_act_tile)
+                ) % group_row_blocks
+                col_first_block = col_work_tile * cutlass.Int32(
+                    params.COMBINE_SWIGLU_BWD_SCALE_COLS_PER_TILE
+                )
+                row_block = (
+                    start_m // cutlass.Int32(params.sf_vec_size) + local_row_block
+                )
+                row_start = start_m + local_row_block * cutlass.Int32(
+                    params.sf_vec_size
+                )
+                act_tile_slot = act_tile_start + local_row_block // cutlass.Int32(
+                    row_blocks_per_act_tile
                 )
 
-        start_m += m_size
-        act_tile_start += group_act_tiles
-        tile_start = tile_end
+                col_block = col_first_block
+                if col_block < source_scale_cols:
+                    _combine_swiglu_bwd_quantize_tile(
+                        params,
+                        warp_lane,
+                        mDoneCounter,
+                        mDz,
+                        mH1,
+                        mRowQWords,
+                        mRowScale,
+                        mDxyColQWords,
+                        mDxyColScale,
+                        act_tile_slot,
+                        row_start,
+                        row_block,
+                        col_block,
+                        row_blocks_total,
+                        K,
+                        mScatter,
+                    )
+                    if cutlass.const_expr(signal_col_tile_done):
+                        _mega_combine_quant_signal_col_tile_done(
+                            mDoneCounter,
+                            col_done_counter_offset,
+                            g * col_work_tiles + col_work_tile,
+                            warp_lane,
+                        )
+
+                tile_idx += cutlass.Int32(1)
+                if tile_idx == tile_batch_end:
+                    tile_idx_base = _combine_swiglu_quant_fetch_warp_tile_batch(
+                        mWorkCounter,
+                        warp_lane,
+                        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH,
+                    )
+                    tile_idx = tile_idx_base
+                    tile_batch_end = tile_idx_base + cutlass.Int32(
+                        params.COMBINE_SWIGLU_WORK_TILES_PER_FETCH
+                    )
+
+            start_m += m_size
+            act_tile_start += group_act_tiles
+            tile_start = tile_end
 
 
 @cute.jit

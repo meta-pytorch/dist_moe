@@ -82,6 +82,7 @@ from .params import (
     MEGA_WORK_INFO_FIELDS,
     MegaWorkTileInfo,
 )
+from .locality import ld_preferred_fetch
 
 _HAS_MAP_DSMEM_PTR = hasattr(cute.arch, "map_dsmem_ptr")
 
@@ -1447,6 +1448,10 @@ def _producer_fetch_tile_idx(
     cta_sync_cnt: Int32,
     NUM_CTAS: cutlass.Constexpr[int],
     NUM_CTA_SYNC_BARS: cutlass.Constexpr[int],
+    LD_AWARE: cutlass.Constexpr[bool] = False,
+    ld_die=None,
+    ld_split=None,
+    ld_total=None,
 ):
     bar_idx = Int32(0)
     bar_phase = Int32(0)
@@ -1455,12 +1460,17 @@ def _producer_fetch_tile_idx(
 
     if cluster_cta_rank == 0:
         with cute.arch.elect_one():
-            tile_idx_local = cute.arch.atomic_add(
-                counter_ptr,
-                Int32(1),
-                sem="relaxed",
-                scope="gpu",
-            )
+            if cutlass.const_expr(LD_AWARE):
+                tile_idx_local = ld_preferred_fetch(
+                    counter_ptr, ld_die, ld_split, ld_total, Int32
+                )
+            else:
+                tile_idx_local = cute.arch.atomic_add(
+                    counter_ptr,
+                    Int32(1),
+                    sem="relaxed",
+                    scope="gpu",
+                )
             cute.arch.store(tile_id_smem_ptr + tile_buf, tile_idx_local, ss="cta")
             if cutlass.const_expr(NUM_CTAS == 2):
                 remote_ptr = _map_remote_smem_ptr(
@@ -1824,6 +1834,117 @@ class DynamicTileScheduler:
             self.tile_consumer_mbar,
             self.tile_id_smem_ptr,
         )
+        return self.tile_idx
+
+
+class LDDynamicTileScheduler(DynamicTileScheduler):
+    """``DynamicTileScheduler`` whose leader fetch prefers this die's tiles.
+
+    Tiles ``[0, ld_split)`` belong to die 0 and ``[ld_split, ld_total)`` to
+    die 1; ``counter_ptr`` addresses two counters (see
+    ``locality.ld_preferred_fetch``). Consumers are unchanged.
+    """
+
+    def __init__(self, *args, ld_die=None, ld_split=None, ld_total=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ld_die = ld_die
+        self.ld_split = ld_split
+        self.ld_total = ld_total
+
+    def __extract_mlir_values__(self) -> List[ir.Value]:
+        values = super().__extract_mlir_values__()
+        for v in (self.ld_die, self.ld_split, self.ld_total):
+            values.extend(extract_mlir_values(v))
+        return values
+
+    def __new_from_mlir_values__(
+        self, values: List[ir.Value]
+    ) -> "LDDynamicTileScheduler":
+        assert len(values) == 5
+        base = super().__new_from_mlir_values__(values[:2])
+        return LDDynamicTileScheduler(
+            tile_idx=base.tile_idx,
+            cta_sync_cnt=base.cta_sync_cnt,
+            counter_ptr=self.counter_ptr,
+            tile_cta_bar_mbar=self.tile_cta_bar_mbar,
+            tile_id_smem_ptr=self.tile_id_smem_ptr,
+            tile_consumer_mbar=self.tile_consumer_mbar,
+            tile_producer_mbar=self.tile_producer_mbar,
+            cluster_cta_rank=self.cluster_cta_rank,
+            NUM_CTAS=self.NUM_CTAS,
+            NUM_TILE_BUFFERS=self.NUM_TILE_BUFFERS,
+            NUM_TILE_CTA_BARS=self.NUM_TILE_CTA_BARS,
+            ld_die=new_from_mlir_values(self.ld_die, [values[2]]),
+            ld_split=new_from_mlir_values(self.ld_split, [values[3]]),
+            ld_total=new_from_mlir_values(self.ld_total, [values[4]]),
+        )
+
+    @staticmethod
+    @cute.jit
+    def create_producer(
+        counter_ptr: cute.Pointer,
+        tile_cta_bar_mbar: cute.Pointer,
+        tile_id_smem_ptr: cute.Pointer,
+        tile_consumer_mbar: cute.Pointer,
+        tile_producer_mbar: cute.Pointer,
+        cluster_cta_rank: Int32,
+        NUM_CTAS: cutlass.Constexpr[int],
+        NUM_TILE_BUFFERS: cutlass.Constexpr[int],
+        NUM_TILE_CTA_BARS: cutlass.Constexpr[int],
+        ld_die: Int32,
+        ld_split: Int32,
+        ld_total: Int32,
+    ) -> "LDDynamicTileScheduler":
+        cta_sync_cnt = Int32(0)
+        tile_idx = _producer_fetch_tile_idx(
+            counter_ptr,
+            cluster_cta_rank,
+            tile_cta_bar_mbar,
+            tile_id_smem_ptr,
+            Int32(0),
+            cta_sync_cnt,
+            NUM_CTAS,
+            NUM_CTA_SYNC_BARS=NUM_TILE_CTA_BARS,
+            LD_AWARE=True,
+            ld_die=ld_die,
+            ld_split=ld_split,
+            ld_total=ld_total,
+        )
+        cta_sync_cnt += Int32(1)
+        return LDDynamicTileScheduler(
+            tile_idx=tile_idx,
+            cta_sync_cnt=cta_sync_cnt,
+            counter_ptr=counter_ptr,
+            tile_cta_bar_mbar=tile_cta_bar_mbar,
+            tile_id_smem_ptr=tile_id_smem_ptr,
+            tile_consumer_mbar=tile_consumer_mbar,
+            tile_producer_mbar=tile_producer_mbar,
+            cluster_cta_rank=cluster_cta_rank,
+            NUM_CTAS=NUM_CTAS,
+            NUM_TILE_BUFFERS=NUM_TILE_BUFFERS,
+            NUM_TILE_CTA_BARS=NUM_TILE_CTA_BARS,
+            ld_die=ld_die,
+            ld_split=ld_split,
+            ld_total=ld_total,
+        )
+
+    @cute.jit
+    def advance_producer(self, accum_cnt_out: Int32) -> Int32:
+        self.tile_idx = _producer_fetch_tile_idx(
+            self.counter_ptr,
+            self.cluster_cta_rank,
+            self.tile_cta_bar_mbar,
+            self.tile_id_smem_ptr,
+            accum_cnt_out % self.NUM_TILE_BUFFERS,
+            self.cta_sync_cnt,
+            self.NUM_CTAS,
+            NUM_CTA_SYNC_BARS=self.NUM_TILE_CTA_BARS,
+            LD_AWARE=True,
+            ld_die=self.ld_die,
+            ld_split=self.ld_split,
+            ld_total=self.ld_total,
+        )
+        self.cta_sync_cnt += Int32(1)
         return self.tile_idx
 
 
