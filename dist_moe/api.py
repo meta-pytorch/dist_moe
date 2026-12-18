@@ -404,6 +404,13 @@ class Config:
             inference routing, layouts, formats, and scratch-only planning.
             Per-call `torch.no_grad()` evaluation on a training context is
             supported independently and does not consume activation slots.
+        die_placement: Experimental. On GPUs with two dies (locality
+            domains), back the activation buffer with die-local memory and
+            split each call's rows at their tile-aligned middle row R0: the
+            row operands of rows below R0 live on die 0 and are processed by
+            die 0's SMs, the rest on die 1. Supports staged MXFP8 training
+            without host-backed scratch. On a GPU with one die it changes
+            nothing. Numerics are identical to placement off.
     """
 
     max_num_local_input_tokens: int
@@ -427,6 +434,7 @@ class Config:
     inference: bool = False
     situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT
     situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT
+    die_placement: bool = False
 
     def __post_init__(self) -> None:  # noqa: C901
         """Validate static execution parameters.
@@ -551,6 +559,25 @@ class Config:
             raise ValueError("block-scaled SiTU-GLU supports MXFP8 E4M3 only")
         if self.block_scaled is not None:
             _validate_block_scaled_config(self)
+        if not isinstance(self.die_placement, bool):
+            raise TypeError("die_placement must be a bool")
+        if self.die_placement:
+            if (
+                self.block_scaled is None
+                or self.block_scaled.format is not BlockScaledFormat.MXFP8_E4M3
+                or self.block_scaled.pipeline != "staged"
+                or self.inference
+            ):
+                raise ValueError(
+                    "die_placement supports staged MXFP8 training only "
+                    "(block_scaled=BlockScaledConfig(pipeline='staged'), "
+                    "inference=False)"
+                )
+            if self.vmm is not None:
+                raise ValueError(
+                    "die_placement cannot be combined with host-backed scratch "
+                    "(vmm) yet"
+                )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1251,6 +1278,8 @@ class Context:
         memory_plan: Resolved activation, device-scratch, and host-scratch layout.
         _context_id: Process-local custom-operation identifier.
         _vmm_pool: Private PyTorch memory pool owning a VMM allocation.
+        _die_pool: Private PyTorch memory pool owning a die-placed activation
+            buffer (Config.die_placement).
         _closed: Whether this context has been closed.
         _vmm_teardown_device: Device whose failed VMM teardown remains retryable.
     """
@@ -1262,6 +1291,7 @@ class Context:
     memory_plan: MemoryPlan | None
     _context_id: str
     _vmm_pool: Any | None = None
+    _die_pool: Any | None = None
     _closed: bool = False
     _vmm_teardown_device: int | None = None
 
@@ -1399,6 +1429,21 @@ class Context:
         ):
             return
         self._closed = True
+        if self._die_pool is not None:
+            from ._die_placement import unregister_buffer
+
+            assert self.activation_buffer is not None
+            device = self.activation_buffer.buffer.device
+            torch.cuda.synchronize(device)
+            unregister_buffer(self.activation_buffer.buffer)
+            # Drop the tensor before the MemPool so its free callback unmaps
+            # the virtual range while the allocator remains alive.
+            self.activation_buffer.buffer = torch.empty(
+                0, dtype=torch.uint8, device=device
+            )
+            self._die_pool = None
+            gc.collect()
+            torch.cuda.empty_cache()
         if self._vmm_pool is not None:
             assert self.activation_buffer is not None
             device = self.activation_buffer.buffer.device
@@ -1465,6 +1510,56 @@ def _finish_vmm_device_teardown(device_index: int) -> None:
         )
     with _CONTEXT_LOCK:
         _VMM_ACTIVE_DEVICES.discard(device_index)
+
+
+def _die_layout(
+    config: Config,
+    plan: MemoryPlan,
+    world_size: int,
+    device: torch.device,
+) -> Any:
+    """Die layout for ``Config.die_placement`` on this GPU, or None.
+
+    Placement applies only on a GPU with two dies; elsewhere the context uses
+    the ordinary layout. The die layout keeps the ordinary slot size, so the
+    planner's recompute decisions are unchanged.
+
+    Raises:
+        ValueError: If the GPU has two dies but fewer than two local experts.
+    """
+    if not config.die_placement:
+        return None
+    from ._die_placement import locality_domain_count, plan_die_layout
+    from ._vmm import die_allocation_granularity
+
+    assert device.index is not None
+    if locality_domain_count(device.index) != 2:
+        logger.info("die_placement: device %s has one die; placement is off", device)
+        return None
+    num_local_experts = config.num_experts // world_size
+    if num_local_experts < 2:
+        raise ValueError(
+            f"die_placement needs at least two experts per GPU, got {num_local_experts}"
+        )
+    total = plan.total_device_buffer_bytes
+    scratch = plan.device_scratch_bytes
+    slots = config.num_activation_slots
+    slot_bytes = (total - scratch) // slots // _MEMORY_ALIGNMENT * _MEMORY_ALIGNMENT
+    layout = plan_die_layout(
+        _model_config(config, ep_size=world_size),
+        num_activation_slots=slots,
+        activation_slot_bytes=slot_bytes,
+        scratch_bytes=total - slots * slot_bytes,
+        layers_per_slot=config.max_moe_layers_per_activation_slot,
+        granule=die_allocation_granularity(device.index),
+    )
+    logger.info(
+        "die_placement: %.2f GiB buffer (ordinary %.2f GiB), %.2f GiB in die sections",
+        layout.total_bytes / 2**30,
+        total / 2**30,
+        layout.die_bytes() / 2**30,
+    )
+    return layout
 
 
 def _allocate_vmm_buffer(
@@ -1678,6 +1773,7 @@ def create_context(  # noqa: C901
             _finish_vmm_device_teardown(device.index)
         raise
     vmm_pool = None
+    die_pool = None
     raw_buffer = None
     if uses_vmm:
         try:
@@ -1711,15 +1807,28 @@ def create_context(  # noqa: C901
             _finish_vmm_device_teardown(device.index)
             raise
     else:
-        activation_buffer = ActivationBuffer.create(
-            total_size_in_bytes=plan.total_device_buffer_bytes,
-            ep_size=world_size,
-            device=device,
-            scratch_mem_size_in_bytes=plan.device_scratch_bytes,
-            num_activation_slots=config.num_activation_slots,
-            num_moe_layers=config.max_moe_layers_per_activation_slot,
-            inference_mode=config.inference,
-        )
+        die_layout = _die_layout(config, plan, world_size, device)
+        if die_layout is not None:
+            from ._die_placement import allocate_buffer, register_buffer
+
+            raw_buffer, die_pool = allocate_buffer(die_layout, device)
+            activation_buffer = ActivationBuffer.create_die_placed(
+                raw_buffer,
+                die_layout,
+                ep_size=world_size,
+                num_moe_layers=config.max_moe_layers_per_activation_slot,
+            )
+            register_buffer(activation_buffer.buffer)
+        else:
+            activation_buffer = ActivationBuffer.create(
+                total_size_in_bytes=plan.total_device_buffer_bytes,
+                ep_size=world_size,
+                device=device,
+                scratch_mem_size_in_bytes=plan.device_scratch_bytes,
+                num_activation_slots=config.num_activation_slots,
+                num_moe_layers=config.max_moe_layers_per_activation_slot,
+                inference_mode=config.inference,
+            )
     activation_buffer.scratch_capacity_factor = plan.total_scratch_capacity_factor
     activation_buffer.model_config = _model_config(config, ep_size=world_size)
     if plan.inference_operand_bytes is not None:
@@ -1741,6 +1850,7 @@ def create_context(  # noqa: C901
             context_id=context_id,
             vmm_pool=vmm_pool,
         )
+        context._die_pool = die_pool
         _register_context(context_id, context)
     return context
 

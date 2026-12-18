@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from typing import Any
 from logging import getLogger
 
 import torch
@@ -306,22 +307,35 @@ class ActivationBuffer:
     _overflow_check_staging: torch.Tensor | None = dataclasses.field(
         default=None, init=False, repr=False
     )
+    # Die placement (Config.die_placement): the buffer layout and its planner
+    # table on the device. None for the ordinary layout.
+    die_layout: Any = None
+    die_layout_table: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         """Align the allocation and snapshot its initial planner state."""
         self.buffer = _normalize_aligned_buffer(self.buffer)
-        initial_offsets = [
-            i * self.activation_slot_bytes for i in range(self.num_activation_slots)
-        ]
-        _assert_slot_boundaries_aligned(initial_offsets + [self.buffer.numel()])
+        if self.die_layout is not None:
+            layout = self.die_layout
+            initial_offsets = list(layout.slot_starts)
+            scratch_end = layout.scratch_general_end
+            slot_free = [
+                end - start
+                for start, end in zip(layout.slot_starts, layout.slot_general_ends)
+            ]
+        else:
+            initial_offsets = [
+                i * self.activation_slot_bytes for i in range(self.num_activation_slots)
+            ]
+            scratch_end = self.buffer.numel()
+            slot_free = [self.activation_slot_bytes] * self.num_activation_slots
+        _assert_slot_boundaries_aligned(initial_offsets + [scratch_end])
         self.initial_buffer_offsets = torch.tensor(
-            initial_offsets + [self.buffer.numel()],
+            initial_offsets + [scratch_end],
             dtype=self.buffer_offsets.dtype,
             device=self.buffer_offsets.device,
         )
-        initial_peak_min_free_space = [self.activation_slot_bytes] * (
-            self.num_activation_slots
-        )
+        initial_peak_min_free_space = slot_free
         self.initial_peak_min_free_space = torch.tensor(
             initial_peak_min_free_space + [self.scratch_region_size],
             dtype=self.peak_min_free_space.dtype,
@@ -340,7 +354,9 @@ class ActivationBuffer:
 
     @property
     def scratch_region_size(self) -> int:
-        """Size in bytes of the shared scratch region."""
+        """Size in bytes of the shared scratch region (its ordinary part under die placement)."""
+        if self.die_layout is not None:
+            return self.die_layout.scratch_general_end - self.die_layout.scratch_base
         return (
             self.buffer.numel() - self.num_activation_slots * self.activation_slot_bytes
         )
@@ -628,6 +644,53 @@ class ActivationBuffer:
             host_scratch_size=host_scratch_size,
             inference_mode=inference_mode,
         )
+
+    @classmethod
+    def create_die_placed(
+        cls,
+        buffer: torch.Tensor,
+        layout: Any,
+        ep_size: int,
+        num_moe_layers: int,
+    ) -> ActivationBuffer:
+        """Wrap a die-placed buffer (``_die_placement.DieLayout``) for training.
+
+        Args:
+            buffer: uint8 allocation of ``layout.total_bytes`` with die sections.
+            layout: The die layout the planner follows.
+            ep_size: Number of expert-parallel ranks.
+            num_moe_layers: MoE layers per activation slot.
+
+        Returns:
+            ActivationBuffer whose planner state follows ``layout``.
+        """
+        buffer = _normalize_aligned_buffer(buffer, required_size=layout.total_bytes)
+        device = buffer.device
+        N = len(layout.slot_starts)
+        slot_ids = torch.arange(max(N, 1), dtype=torch.int64, device=device)
+        placeholder = torch.zeros(N + 1, dtype=torch.int64, device=device)
+        instance = cls(
+            buffer=buffer,
+            buffer_offsets=placeholder.clone(),
+            saved_activation_bytes_per_rank=torch.zeros(
+                N * ep_size, dtype=torch.int64, device=device
+            ),
+            peak_min_free_space=placeholder.clone(),
+            num_activation_slots=N,
+            activation_slot_bytes=layout.activation_slot_bytes,
+            activation_slot_ids_S=slot_ids,
+            activation_slot_id_1=slot_ids.narrow(0, 0, 1),
+            num_moe_layers=num_moe_layers,
+            _num_moe_layers_in_selected_slot=num_moe_layers,
+            moe_layer_id=torch.zeros(N, dtype=torch.int64, device=device),
+            die_layout=layout,
+            die_layout_table=torch.tensor(
+                layout.table(), dtype=torch.int64, device=device
+            ),
+        )
+        instance.buffer_offsets.copy_(instance.initial_buffer_offsets)
+        instance.peak_min_free_space.copy_(instance.initial_peak_min_free_space)
+        return instance
 
     def reset(self) -> None:
         """Reset the buffer state to initial values.
@@ -2106,6 +2169,31 @@ class BackwardPlan:
     blockscaled: BlockscaledBackwardPlan | None = None
 
 
+def _die_plan_kwargs(
+    buffer_status: ActivationBuffer,
+    model_config: ModelConfig,
+    num_tokens_per_local_expert: torch.Tensor | None,
+    inference_mode: bool,
+) -> dict:
+    """Planner arguments for die placement, or {} for the ordinary layout."""
+    if (
+        buffer_status.die_layout is None
+        or inference_mode
+        or model_config.mega
+        or model_config.native_backward
+        or model_config.interleaved_fc13
+    ):
+        return {}
+    if num_tokens_per_local_expert is None:
+        raise ValueError("die placement needs the per-expert received row counts")
+    return {
+        "die_layout_ptr": buffer_status.die_layout_table,
+        "expert_rows_ptr": num_tokens_per_local_expert,
+        "num_local_experts": int(num_tokens_per_local_expert.shape[0]),
+        "die_mode": True,
+    }
+
+
 def _get_blockscaled_forward_plan(
     num_recv_tokens: torch.Tensor,
     num_recv_tokens_per_rank: torch.Tensor,
@@ -2116,6 +2204,7 @@ def _get_blockscaled_forward_plan(
     num_moe_layers_in_slot: int,
     inference_mode: bool,
     scratch_only: bool,
+    num_tokens_per_local_expert: torch.Tensor | None = None,
 ) -> ForwardPlan:
     """Build the block-scaled forward activation plan.
 
@@ -2134,6 +2223,8 @@ def _get_blockscaled_forward_plan(
         inference_mode: Whether to allocate scratch-only inference state.
         scratch_only: Whether a training-context forward has no backward
             consumer and therefore must not update activation-slot state.
+        num_tokens_per_local_expert: Padded received rows per local expert;
+            required under die placement to find this call's split row R0.
 
     Returns:
         Forward offsets and recompute decision.
@@ -2154,6 +2245,11 @@ def _get_blockscaled_forward_plan(
         device=device,
     )
     N = buffer_status.num_activation_slots
+    die_kwargs = _die_plan_kwargs(
+        buffer_status, model_config, num_tokens_per_local_expert, inference_mode
+    )
+    if die_kwargs:
+        die_kwargs["die_slot_pairs"] = buffer_status.die_layout.slot_pairs is not None
     _triton_get_blockscaled_forward_plan[(1,)](
         num_recv_tokens_ptr=num_recv_tokens,
         num_recv_tokens_per_rank_ptr=num_recv_tokens_per_rank,
@@ -2188,6 +2284,7 @@ def _get_blockscaled_forward_plan(
         scratch_only=scratch_only,
         native_backward=model_config.native_backward,
         interleaved_fc13=model_config.interleaved_fc13,
+        **die_kwargs,
     )
     # Unpack in the same order the kernel stores into fwd_offsets_ptr.
     (
@@ -2227,6 +2324,7 @@ def _get_blockscaled_backward_plan(
     forward_plan: ForwardPlan,
     buffer_status: ActivationBuffer,
     model_config: ModelConfig,
+    num_tokens_per_local_expert: torch.Tensor | None = None,
 ) -> BackwardPlan:
     """Build the block-scaled backward activation plan.
 
@@ -2241,6 +2339,8 @@ def _get_blockscaled_backward_plan(
         forward_plan: Matching forward plan and saved offsets.
         buffer_status: Mutable activation-buffer state.
         model_config: Static planner model geometry.
+        num_tokens_per_local_expert: Padded received rows per local expert;
+            required under die placement to find this call's split row R0.
 
     Returns:
         Backward offsets for saved or recomputed operands and gradients.
@@ -2293,6 +2393,9 @@ def _get_blockscaled_backward_plan(
         moe_layer_id_ptr=buffer_status.moe_layer_id,
         mega=model_config.mega,
         native_backward=model_config.native_backward,
+        **_die_plan_kwargs(
+            buffer_status, model_config, num_tokens_per_local_expert, False
+        ),
     )
     # chunks are ordered as the kernel stores them into bwd_offsets_ptr. Of the
     # dense BackwardPlan slots (0..5) only h1 (1) and grad_h2 (3) carry real
@@ -2326,6 +2429,7 @@ def get_forward_plan(
     inference_mode: bool = False,
     num_recv_tokens_per_rank_snapshot: torch.Tensor | None = None,
     scratch_only: bool = False,
+    num_tokens_per_local_expert: torch.Tensor | None = None,
 ) -> ForwardPlan:
     """Create a forward execution plan for distributed MoE layer.
 
@@ -2358,6 +2462,8 @@ def get_forward_plan(
             per-rank counts consumed by the corresponding backward pass.
         scratch_only: If True, use shared scratch without changing saved-state
             pointers because no backward can consume this forward.
+        num_tokens_per_local_expert: Padded received rows per local expert;
+            required under die placement to find this call's split row R0.
 
     Returns:
         ForwardPlan with the recompute decision and memory offsets. BF16 packs
@@ -2373,7 +2479,8 @@ def get_forward_plan(
             f"inference_mode={inference_mode}."
         )
     scratch_only = scratch_only or inference_mode
-    if scratch_only and not inference_mode:
+    if scratch_only and not inference_mode and buffer_status.die_layout is None:
+        # Under die placement the row slot and h1 have their own die pairs.
         validate_scratch_only_capacity(
             buffer_status.scratch_region_size,
             model_config,
@@ -2409,6 +2516,7 @@ def get_forward_plan(
             _num_moe_layers_in_selected_slot,
             inference_mode,
             scratch_only,
+            num_tokens_per_local_expert,
         )
 
     # Allocate output tensors for plan offsets
@@ -2485,6 +2593,7 @@ def get_backward_plan(
     forward_plan: ForwardPlan,
     buffer_status: ActivationBuffer,
     model_config: ModelConfig,
+    num_tokens_per_local_expert: torch.Tensor | None = None,
 ) -> BackwardPlan:
     """Create a backward execution plan for distributed MoE layer.
 
@@ -2515,6 +2624,9 @@ def get_backward_plan(
             and number of tokens saved from each rank. Modified in place.
         model_config: ModelConfig containing element_size, hidden_dim,
             intermediate_dim, and other parameters needed for memory calculations.
+        num_tokens_per_local_expert: Padded received rows per local expert;
+            required under die placement to find this call's split row R0.
+
     Returns:
         BackwardPlan with memory offsets for all backward pass tensors.
         buffer_status is updated in place with new buffer_offsets and
@@ -2530,6 +2642,7 @@ def get_backward_plan(
             forward_plan,
             buffer_status,
             model_config,
+            num_tokens_per_local_expert,
         )
 
     # Allocate output tensors
