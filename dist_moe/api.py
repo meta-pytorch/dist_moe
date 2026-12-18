@@ -271,18 +271,28 @@ class BlockScaledConfig:
             DGRAD/WGRAD pair; NVFP4 remains forward-only.
         kernel_config: Optional expert pipeline override; ``None`` selects the
             shape-aware defaults.
+        weight_only: Weight-only quantization for 8-bit and lower formats:
+            quantize the weights and keep activations in BF16. Currently
+            supported for NVFP4 Mega inference (W4A16): weights are prepared
+            as for NVFP4, with W13 prepared by ``fuse_swiglu=True``; one fused
+            kernel runs dispatch, FC13 + SwiGLU, FC2 and combine, decoding the
+            weights to BF16 in tensor memory. It selects its own tiles (no
+            ``kernel_config``) and supports plain SwiGLU with device-only
+            scratch (``vmm=None``).
     """
 
     format: BlockScaledFormat = BlockScaledFormat.MXFP8_E4M3
     fast_math: bool = False
     pipeline: Literal["staged", "mega"] = "staged"
     kernel_config: BlockScaledKernelConfig | None = None
+    weight_only: bool = False
 
     def __post_init__(self) -> None:
         """Validate the supported public precision surface.
 
         Raises:
-            ValueError: If the format or fast-math combination is unsupported.
+            ValueError: If the format, fast-math, pipeline, weight-only, or
+                kernel-config combination is unsupported.
         """
         supported = {
             BlockScaledFormat.MXFP8_E4M3,
@@ -294,6 +304,14 @@ class BlockScaledConfig:
             raise ValueError("fast_math is supported only by the MXFP8 fused path")
         if self.pipeline not in ("staged", "mega"):
             raise ValueError("block-scaled pipeline must be 'staged' or 'mega'")
+        if self.weight_only and (
+            self.format is not BlockScaledFormat.NVFP4 or self.pipeline != "mega"
+        ):
+            raise ValueError(
+                "weight_only is currently supported only for NVFP4 with pipeline='mega'"
+            )
+        if self.weight_only and self.kernel_config is not None:
+            raise ValueError("weight_only NVFP4 does not accept a kernel_config")
         if self.kernel_config is not None:
             expected_k = 128
             if self.kernel_config.block_k != expected_k:
@@ -549,6 +567,18 @@ class Config:
             and self.block_scaled.format is not BlockScaledFormat.MXFP8_E4M3
         ):
             raise ValueError("block-scaled SiTU-GLU supports MXFP8 E4M3 only")
+        if (
+            self.block_scaled is not None
+            and self.block_scaled.weight_only
+            and self.activation != "swiglu"
+        ):
+            raise ValueError("weight_only NVFP4 inference supports plain SwiGLU only")
+        if (
+            self.block_scaled is not None
+            and self.block_scaled.weight_only
+            and self.vmm is not None
+        ):
+            raise ValueError("weight_only NVFP4 inference requires device-only scratch")
         if self.block_scaled is not None:
             _validate_block_scaled_config(self)
 
@@ -1630,6 +1660,21 @@ def create_context(  # noqa: C901
             f"world_size={world_size}"
         )
     device = _resolve_cuda_device(device)
+    if (
+        config.inference
+        and config.block_scaled is not None
+        and config.block_scaled.weight_only
+        and config.num_sms is not None
+    ):
+        from .kernels._environment import num_sms_per_device
+
+        device_sms = num_sms_per_device(device)
+        if config.num_sms > device_sms:
+            raise ValueError(
+                f"weight_only Mega inference needs num_sms <= {device_sms}, "
+                f"the device's SM count, so its CTAs are co-resident; got "
+                f"{config.num_sms}"
+            )
     plan = plan_memory(config, world_size, device=device)
     if emulate_peer_buffers is None:
         emulate_peer_buffers = is_fake_process_group(group)
