@@ -1610,7 +1610,7 @@ def create_context(  # noqa: C901
     or CUDA-graph capture and close it only after all captured replays stop.
 
     Args:
-        group: Expert-parallel process group.
+        group: Expert-parallel group with a power-of-two rank count.
         config: Static distributed MoE configuration.
         device: CUDA device, defaulting to the current device.
         emulate_peer_buffers: Whether every virtual peer should alias local
@@ -1627,6 +1627,11 @@ def create_context(  # noqa: C901
     if not torch.cuda.is_available():
         raise RuntimeError("CuTe distributed MoE requires CUDA")
     world_size = dist.get_world_size(group)
+    # The routing kernels partition a power-of-two CTA grid across ranks.
+    if world_size < 1 or world_size & (world_size - 1):
+        raise ValueError(
+            f"expert-parallel group size must be a power of two, got {world_size}"
+        )
     if config.num_experts % world_size != 0:
         raise ValueError(
             f"num_experts={config.num_experts} must be divisible by "

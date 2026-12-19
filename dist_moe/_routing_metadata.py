@@ -23,6 +23,7 @@ from ._buffers import (
 from .kernels.config import num_sms_per_device
 from .kernels.pdl import pdl_launch_kwargs
 from .kernels.triton.dist_dispatch_routing_kernel import (
+    _triton_check_bounded_bf16_routes,
     _triton_clear_decode_routing_state,
     _triton_decode_dispatch_routing,
     _triton_dispatch_routing_combine,
@@ -30,6 +31,34 @@ from .kernels.triton.dist_dispatch_routing_kernel import (
     _triton_dispatch_routing_split,
     _triton_dist_gather_metadata as _gather_routing_metadata_kernel,
 )
+
+
+def _check_bounded_bf16_routes(
+    routing_buffer: SymmetricMemoryBuffer,
+    tokens: int,
+    topk: int,
+    local_experts: int,
+    capacity: int,
+) -> None:
+    """Reject invalid peer headers and over-capacity traffic before writing pointer tables."""
+    world = routing_buffer.group.size()
+    slots = world * tokens * topk
+    check_capacity = slots > capacity
+    if world > 1 or check_capacity:
+        _triton_check_bounded_bf16_routes[(1,)](
+            routing_buffer.buffer_ptrs_tensor,
+            routing_buffer.hdl.rank,
+            world,
+            tokens,
+            topk,
+            local_experts,
+            capacity,
+            _ROUTING_HEADER_SIZE_BYTES,
+            triton.next_power_of_2(world),
+            triton.next_power_of_2(slots),
+            check_capacity,
+        )
+
 
 _DECODE_ROUTING_MAX_WARPS = 16
 # Route slots (token, top-k pairs) per fused decode-routing CTA, one or more
