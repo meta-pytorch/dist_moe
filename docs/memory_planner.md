@@ -30,11 +30,62 @@ The activation buffer is not CUDA managed memory. With VMM, one stable virtual
 address range is backed by explicit device, host, and device physical sections.
 Pages do not migrate and the CPU never participates in an execution-time copy.
 
+With `backend="helion"`, real and emulated symmetric buffers each reserve a 256-byte
+prefix outside the activation plan. The context owns each full allocation.
+Peer pointers and typed views start after the prefix so Helion can use a
+flat grid for projections with explicit peer synchronization.
+
+The Helion activation allocation holds the saved values
+used by the registered operation. Separate small device tensors hold their
+offsets. The expert kernels also
+allocate private PyTorch CUDA tensors for routed inputs, projections and
+gradients. Budget their peak HBM usage **in addition to** the activation
+allocation and the symmetric buffers. Captured graphs retain their private
+allocator pools for replay.
+
+For BF16, let `P` be the physical projection row capacity, rounded to 128 or
+256 rows for the selected GEMM. A private `[P, D]` input or down-projection
+costs `2 * P * D` bytes. A `[P, 2F]` gate/up projection costs `4 * P * F`
+bytes, and a separate `[P, F]` activation costs `2 * P * F` bytes. Some paths
+reuse the input rows for the activation or place the down-projection directly
+in peer slots. Backward can also hold private gradient rows. For example, a
+single `[24576, 3072]` BF16 tensor occupies 144 MiB.
+
+On a compact two-rank route with 256 input and intermediate features,
+the sorted input and the gated W13 result each use a `[256, 256]` BF16
+buffer (128 KiB per rank). W13 applies its gate before storing; W2
+consumes that result and writes directly to its peer slots. Two private
+int32 tables take `1024 * local_experts` bytes for route codes and
+`8 * tokens_per_rank * top_k` bytes for owners. An explicit 64-bit
+index setting uses the split projection and scatter instead.
+
+On two real ranks with more than 1,024 total input slots, the placement
+path can write results directly to their owners. It requires a receive
+capacity of at least 256 rows per local expert and signed 32-bit indices
+for its tables, weights, input rows and peer destinations. Forward checks
+the W2 reduction width. Backward checks the doubled W13 width when it
+reconstructs placement for the input gradient.
+Its two private int32 tables cost `4 * local_experts * round_up(capacity, 256)`
+bytes for route codes and `8 * tokens_per_rank * top_k` bytes for slot owners
+on each rank. For 512 local experts and capacity 131,072, the route codes
+alone occupy 256 MiB per rank.
+
+To measure peak allocated HBM, prepare the inputs and context, record
+`torch.cuda.memory_allocated(device)`, then call `torch.cuda.reset_peak_memory_stats(device)`
+before the forward, backward or graph capture of interest. Subtract the
+recorded starting value from `torch.cuda.max_memory_allocated(device)` after
+the step to obtain its additional peak allocation.
+
+The bounded two-rank BF16 inference route reserves part of its existing
+scratch prefix for a peer input. `inference_operand_bytes` records that
+reservation and `check_overflow()` counts it after context creation and reset.
+Helion currently requires device-resident scratch. Plans that would map
+overflow scratch to host memory require the native backend.
+
 <a id="build-and-inspect-a-plan"></a>
 ## Build and inspect a plan
 
-`dist_moe.plan_memory(config, ep_size, device=...)` is the source of truth for
-the allocation. It derives:
+`dist_moe.plan_memory(config, ep_size, device=...)` sizes the context-owned activation allocation. It derives:
 
 ```text
 balanced_recv_rows = max_num_local_input_tokens * top_k
