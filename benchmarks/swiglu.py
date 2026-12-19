@@ -27,6 +27,14 @@ import torch
 import torch.distributed as dist
 
 ACTIVATIONS = ("swiglu", "swiglu_clamped", "situ_glu")
+# (tokens per rank, hidden dimension, intermediate dimension)
+SHAPES = {
+    "smoke": (16, 256, 256),
+    "decode": (8, 3584, 3072),
+    "upstream": (128, 3584, 3072),
+    "large-batch": (1024, 3584, 3072),
+    "ultra-prefill": (12288, 3072, 3072),
+}
 GRADIENT_INPUTS = ((0, "x_TD"), (2, "scores_TK"), (3, "w13_EFD"), (4, "w2_EDF"))
 
 
@@ -40,14 +48,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         Validated benchmark options.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tokens", type=int, default=128)
-    parser.add_argument("--hidden", type=int, default=3584)
-    parser.add_argument("--intermediate", type=int, default=3072)
+    parser.add_argument("--shape", choices=SHAPES, default="upstream")
+    parser.add_argument("--tokens", type=int)
+    parser.add_argument("--hidden", type=int)
+    parser.add_argument("--intermediate", type=int)
+    parser.add_argument("--backend", choices=("native", "helion"), default="native")
+    parser.add_argument(
+        "--phase", choices=("training", "inference"), default="training"
+    )
+    parser.add_argument(
+        "--routing", choices=("balanced", "padded", "concentrated"), default="balanced"
+    )
     parser.add_argument("--experts", type=int, default=8)
     parser.add_argument("--top-k", type=int, default=2)
     parser.add_argument("--activation", choices=(*ACTIVATIONS, "all"), default="all")
     parser.add_argument(
-        "--pipeline", choices=("bf16", "staged", "mega"), default="bf16"
+        "--pipeline",
+        choices=("bf16", "staged", "mega", "nvfp4-staged", "nvfp4-mega"),
+        default="bf16",
+    )
+    parser.add_argument(
+        "--weight-layout",
+        choices=("auto", "canonical", "block-major", "interleaved"),
+        default="auto",
     )
     parser.add_argument("--fast-math", action="store_true")
     parser.add_argument("--mode", choices=("eager", "graph"), default="graph")
@@ -61,6 +84,37 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--source-label", default="current")
     parser.add_argument("--source-revision", default="unspecified")
     args = parser.parse_args(argv)
+    if args.weight_layout != "auto" and args.phase != "inference":
+        parser.error("--weight-layout selects inference weights")
+    native_bf16 = args.backend == "native" and args.pipeline == "bf16"
+    if args.weight_layout == "block-major" and not native_bf16:
+        parser.error("block-major weights require native BF16 inference")
+    if args.weight_layout == "interleaved":
+        if args.backend == "native" and args.pipeline in ("staged", "nvfp4-staged"):
+            parser.error(
+                "native interleaved block-scaled weights require the Mega pipeline"
+            )
+        if args.pipeline == "bf16" and not native_bf16:
+            parser.error("Helion BF16 takes canonical row-major weights")
+        if native_bf16 and args.activation == "situ_glu":
+            parser.error(
+                "native BF16 interleaved W13 supports SwiGLU and clamped SwiGLU"
+            )
+    if (
+        args.weight_layout == "canonical"
+        and args.backend == "helion"
+        and args.pipeline.startswith("nvfp4")
+    ):
+        parser.error("Helion NVFP4 takes G8-interleaved W13")
+    for field, value in zip(
+        ("tokens", "hidden", "intermediate"), SHAPES[args.shape], strict=True
+    ):
+        if getattr(args, field) is None:
+            setattr(args, field, value)
+    if args.pipeline.startswith("nvfp4") and (
+        args.phase != "inference" or args.activation == "situ_glu"
+    ):
+        parser.error("NVFP4 supports SwiGLU and clamped SwiGLU inference")
     for field in (
         "tokens",
         "hidden",
@@ -77,8 +131,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--profile-steps cannot be negative")
     if args.top_k > args.experts:
         parser.error("--top-k cannot exceed --experts")
-    if args.fast_math and args.pipeline == "bf16":
-        parser.error("--fast-math is an MXFP8-only option")
+    if args.fast_math and (
+        args.backend != "native" or args.pipeline not in ("staged", "mega")
+    ):
+        parser.error("--fast-math requires native MXFP8")
     return args
 
 
@@ -90,9 +146,12 @@ def make_config(args: argparse.Namespace, activation: str) -> dist_moe.Config:
         activation: Selected SwiGLU-family activation.
 
     Returns:
-        One-layer, one-slot training configuration without VMM.
+        One-layer training or inference configuration without VMM.
     """
+    inference = args.phase == "inference"
     return dist_moe.Config(
+        backend=args.backend,
+        inference=inference,
         max_num_local_input_tokens=args.tokens,
         hidden_dim=args.hidden,
         intermediate_dim=args.intermediate,
@@ -100,26 +159,28 @@ def make_config(args: argparse.Namespace, activation: str) -> dist_moe.Config:
         num_experts=args.experts,
         max_moe_layers_per_activation_slot=1,
         num_activation_slots=1,
-        activation_slot_capacity_factor=1.0,
+        activation_slot_capacity_factor=None if inference else 1.0,
         device_scratch_capacity_factor=1.0,
         block_scaled=(
             None
             if args.pipeline == "bf16"
             else dist_moe.BlockScaledConfig(
-                format=dist_moe.BlockScaledFormat.MXFP8_E4M3,
-                pipeline=args.pipeline,
+                format=dist_moe.BlockScaledFormat.NVFP4
+                if args.pipeline.startswith("nvfp4")
+                else dist_moe.BlockScaledFormat.MXFP8_E4M3,
+                pipeline=args.pipeline.removeprefix("nvfp4-"),
                 fast_math=args.fast_math,
             )
         ),
         activation=activation,
-        wgrad_dtype=torch.bfloat16,
+        wgrad_dtype=None if inference else torch.bfloat16,
     )
 
 
 def make_inputs(
     args: argparse.Namespace, rank: int, world_size: int, device: torch.device
 ) -> tuple[torch.Tensor, ...]:
-    """Create deterministic BF16 operands and globally balanced unique routes.
+    """Create deterministic BF16 operands and unique expert routes.
 
     Args:
         args: Validated tensor dimensions.
@@ -130,7 +191,7 @@ def make_inputs(
     Returns:
         BF16 ``x_TD``, integer IDs and FP32 scores ``[T,K]``, BF16
         ``w13_EFD`` and ``w2_EDF``, and BF16 upstream ``grad_TD``. Input,
-        score, and weight tensors require gradients.
+        score, and weight tensors require gradients in training.
     """
     if args.experts % world_size:
         raise ValueError("expert count must be divisible by EP size")
@@ -145,6 +206,14 @@ def make_inputs(
     ) % args.experts
     scores_TK = torch.full((args.tokens, args.top_k), 1.0 / args.top_k, device=device)
     local_experts = args.experts // world_size
+    if args.routing == "padded":
+        ids_TK[::4, -1] = -1
+        scores_TK[::4, -1] = 0
+    elif args.routing == "concentrated" and local_experts > args.top_k:
+        # Preserve every destination rank and assign a distinct expert per slot.
+        ids_TK = (ids_TK // local_experts) * local_experts + torch.arange(
+            args.top_k, device=device
+        )
     w13_EFD = torch.randn(
         local_experts,
         2 * args.intermediate,
@@ -161,25 +230,76 @@ def make_inputs(
     )
     w13_EFD.mul_(args.hidden**-0.5)
     w2_EDF.mul_(args.intermediate**-0.5)
+    training = args.phase == "training"
     for tensor in (x_TD, scores_TK, w13_EFD, w2_EDF):
-        tensor.requires_grad_()
-    return x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, torch.randn_like(x_TD)
+        tensor.requires_grad_(training)
+    grad_TD = torch.randn_like(x_TD) if training else x_TD.new_empty(0)
+    return x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, grad_TD
 
 
 def make_step(
-    context: dist_moe.Context, inputs: tuple[torch.Tensor, ...]
+    context: dist_moe.Context,
+    inputs: tuple[torch.Tensor, ...],
+    *,
+    weight_layout: str = "auto",
 ) -> Callable[[], torch.Tensor]:
-    """Bind one complete forward/backward call without an optimizer.
+    """Bind a complete training call or prepare the weights for an inference call.
 
     Args:
         context: Caller-owned context, retained throughout measurement.
         inputs: Fixed-shape operands from ``make_inputs``.
+        weight_layout: Inference weight layout to compare.
 
     Returns:
         Callable that replaces functional gradients and rewinds the planner
         through backward. No synchronization or cache clearing occurs inside.
     """
     x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, grad_TD = inputs
+
+    if context.config.inference:
+        policy = context.config.block_scaled
+        if (
+            policy is None
+            and context.config.backend == "native"
+            and weight_layout != "canonical"
+        ):
+            fused_gate = weight_layout == "interleaved" or (
+                weight_layout == "auto"
+                and dist_moe.should_fuse_bf16_swiglu(
+                    context.hidden_dim, context.config.activation
+                )
+            )
+            w13 = dist_moe.prepare_bf16_block_major_weight(
+                w13_EFD, fuse_swiglu=fused_gate
+            )
+            w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+        elif policy is not None:
+            # G8 W13 is the same prepared weight consumed by native Mega and Helion NVFP4.
+            if weight_layout == "auto":
+                fused_gate = context.config.activation != "situ_glu" and (
+                    policy.pipeline == "mega"
+                    or (
+                        context.config.backend == "helion"
+                        and policy.format == dist_moe.BlockScaledFormat.NVFP4
+                    )
+                )
+            else:
+                fused_gate = weight_layout == "interleaved"
+            layout = (
+                dataclasses.replace(policy, pipeline="mega") if fused_gate else policy
+            )
+            w13 = dist_moe.prepare_block_scaled_weight(
+                w13_EFD, layout, inference=True, fuse_swiglu=fused_gate
+            )
+            w2 = dist_moe.prepare_block_scaled_weight(w2_EDF, policy, inference=True)
+        else:
+            w13, w2 = w13_EFD, w2_EDF
+
+        def infer() -> torch.Tensor:
+            """Run forward with fixed weights and route inputs."""
+            return dist_moe.routed_experts(x_TD, ids_TK, scores_TK, w13, w2, context)
+
+        return infer
 
     def step() -> torch.Tensor:
         """Execute one training call, including dynamic weight preparation."""
@@ -251,6 +371,37 @@ def measure(step: Callable[[], Any], args: argparse.Namespace) -> dict[str, Any]
     }
 
 
+def trace_name(args: argparse.Namespace, activation: str, world_size: int) -> str:
+    """Distinguish traces in a shared output directory.
+
+    Args:
+        args: Validated shape, execution and routing options.
+        activation: The gate measured in this trace.
+        world_size: Number of expert-parallel ranks.
+
+    Returns:
+        The original stem for default single-rank native training, or a
+        stem identifying the backend, workload and rank count.
+    """
+    name = f"{args.pipeline}-{activation}-{args.mode}"
+    if (
+        world_size == 1
+        and args.backend == "native"
+        and args.phase == "training"
+        and args.routing == "balanced"
+        and (args.tokens, args.hidden, args.intermediate) == SHAPES["upstream"]
+        and args.experts == 8
+        and args.top_k == 2
+        and not args.fast_math
+    ):
+        return name
+    precision = "-fast" if args.fast_math else ""
+    return (
+        f"{args.backend}-{args.phase}-{name}-{args.routing}-{args.weight_layout}-ep{world_size}"
+        f"-{args.tokens}x{args.hidden}x{args.intermediate}-e{args.experts}-k{args.top_k}{precision}"
+    )
+
+
 def profile_kernels(
     step: Callable[[], Any], args: argparse.Namespace, name: str
 ) -> list[dict[str, Any]]:
@@ -259,7 +410,7 @@ def profile_kernels(
     Args:
         step: Eager training call or graph replay.
         args: Profile length and optional output directory.
-        name: Activation, pipeline, and execution-mode tag.
+        name: Filename stem identifying the profiled workload.
 
     Returns:
         Rank-zero CUDA kernel counts and total durations in microseconds.
@@ -333,15 +484,15 @@ def fake_preflight(
                         output_TD = make_step(
                             context,
                             make_inputs(args, rank, world_size, torch.device("cuda:0")),
+                            weight_layout=args.weight_layout,
                         )()
                         assert output_TD.shape == (args.tokens, args.hidden)
+                        assert context.memory_plan is not None
                         records.append(
                             {
                                 "rank": rank,
                                 "activation": activation,
-                                "plan": dataclasses.asdict(
-                                    dist_moe.plan_memory(config, world_size)
-                                ),
+                                "plan": dataclasses.asdict(context.memory_plan),
                             }
                         )
                 finally:
@@ -358,7 +509,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         argv: Optional command-line arguments.
     """
     args = parse_args(argv)
-    activations = ACTIVATIONS if args.activation == "all" else (args.activation,)
+    supported = (
+        ACTIVATIONS[:2]
+        if args.pipeline.startswith("nvfp4")
+        or (args.pipeline == "bf16" and args.weight_layout == "interleaved")
+        else ACTIVATIONS
+    )
+    activations = supported if args.activation == "all" else (args.activation,)
     if args.fake_ep_size is not None:
         result = fake_preflight(args, activations)
     else:
@@ -374,6 +531,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "source_file": str(Path(dist_moe.__file__).resolve()),
                 "driver_file": str(Path(__file__).resolve()),
                 "pipeline": args.pipeline,
+                "backend": args.backend,
+                "phase": args.phase,
+                "weight_layout": args.weight_layout
+                if args.phase == "inference"
+                else None,
                 "fast_math": args.fast_math,
                 "mode": args.mode,
                 "world_size": world_size,
@@ -386,9 +548,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "windows": args.windows,
                 "steps_per_window": args.steps_per_window,
                 "profile_steps": args.profile_steps,
-                "weight_preparation": "dynamic, included in training call",
-                "wgrad_dtype": "bfloat16",
-                "routing": "balanced cyclic unique expert IDs, uniform scores",
+                "weight_preparation": "before timing"
+                if args.phase == "inference"
+                else "dynamic, included in training call",
+                "wgrad_dtype": None if args.phase == "inference" else "bfloat16",
+                "routing": "balanced cyclic unique expert IDs, uniform scores"
+                if args.routing == "balanced"
+                else args.routing,
                 "gpu": props.name,
                 "sm_count": props.multi_processor_count,
                 "gpu_total_bytes": props.total_memory,
@@ -406,14 +572,18 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
                 try:
                     inputs = make_inputs(args, rank, world_size, device)
-                    step = make_step(context, inputs)
+                    step = make_step(context, inputs, weight_layout=args.weight_layout)
                     for _ in range(args.warmup):
                         step()
                     torch.cuda.synchronize()
                     graph = None
                     if args.mode == "graph":
                         reference_TD = step().detach().clone()
-                        reference_gradients = snapshot_gradients(inputs)
+                        reference_gradients = (
+                            snapshot_gradients(inputs)
+                            if args.phase == "training"
+                            else []
+                        )
                         stream = torch.cuda.Stream()
                         stream.wait_stream(torch.cuda.current_stream())
                         with torch.cuda.stream(stream):
@@ -428,18 +598,20 @@ def main(argv: Sequence[str] | None = None) -> None:
                         torch.testing.assert_close(
                             captured_TD, reference_TD, rtol=0, atol=0
                         )
-                        for (index, name), reference in zip(
-                            GRADIENT_INPUTS, reference_gradients, strict=True
-                        ):
-                            gradient = inputs[index].grad
-                            if gradient is None:
-                                raise RuntimeError(
-                                    f"graph replay did not populate {name}.grad (input {index})"
+                        if reference_gradients:
+                            for (index, name), reference in zip(
+                                GRADIENT_INPUTS, reference_gradients, strict=True
+                            ):
+                                gradient = inputs[index].grad
+                                if gradient is None:
+                                    raise RuntimeError(
+                                        f"graph replay did not populate {name}.grad (input {index})"
+                                    )
+                                torch.testing.assert_close(
+                                    gradient, reference, rtol=0, atol=0
                                 )
-                            torch.testing.assert_close(
-                                gradient, reference, rtol=0, atol=0
-                            )
-                        del captured_TD, reference_TD, reference_gradients, reference
+                            del reference
+                        del captured_TD, reference_TD, reference_gradients
                         timed_step = graph.replay
                     else:
                         timed_step = step
@@ -448,8 +620,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                     allocated = torch.cuda.max_memory_allocated()
                     reserved = torch.cuda.max_memory_reserved()
                     kernel_times = profile_kernels(
-                        timed_step, args, f"{args.pipeline}-{activation}-{args.mode}"
+                        timed_step,
+                        args,
+                        trace_name(args, activation, world_size),
                     )
+                    assert context.memory_plan is not None
                     result["measurements"].append(
                         {
                             "activation": activation,
@@ -459,9 +634,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                             / timing["median_wall_ms_per_step"],
                             "peak_pytorch_allocated_bytes_local": allocated,
                             "peak_pytorch_reserved_bytes_local": reserved,
-                            "memory_plan": dataclasses.asdict(
-                                dist_moe.plan_memory(config, world_size)
-                            ),
+                            "memory_plan": dataclasses.asdict(context.memory_plan),
                             "rank0_kernels": kernel_times,
                         }
                     )
