@@ -13,6 +13,7 @@ import threading
 import types
 import unittest
 import weakref
+from contextlib import AbstractContextManager
 from functools import partial, wraps
 from typing import Any, Callable, get_args, Literal
 from unittest import mock
@@ -60,13 +61,20 @@ from dist_moe._triton_ops import (
     copy_routing_and_dispatch,
 )
 from dist_moe.formats import (
+    AxisMask,
     BlockScaledFormat as _KernelBlockScaledFormat,
+    BlockScaledFormatId,
+    BlockScaledProducer,
+    ScaleFactorLayout,
+    ScaleFactorLayoutId,
+    ScaleReduction,
     canonical_situ_glu,
     SITU_GLU_GATE_BETA_DEFAULT,
     SITU_GLU_UP_BETA_DEFAULT,
 )
 from dist_moe.kernels import (
     blockscaled_config as blockscaled_config_impl,
+    blockscaled_quantize as cute_quant,
     chunked_mega_blockscaled_grouped_gemm as chunked_mega_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
@@ -77,6 +85,7 @@ from dist_moe.kernels import (
 )
 from dist_moe.kernels.triton import swiglu as swiglu_impl
 from dist_moe.kernels.triton.broadcast_n_reduction import scale_and_sum
+from dist_moe.kernels.triton_quantization import blockscaled_quantize as triton_quant
 from torch._higher_order_ops.effects import has_effects
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.device_mesh import init_device_mesh
@@ -88,6 +97,11 @@ from torch.utils.checkpoint import (
     CheckpointPolicy,
     create_selective_checkpoint_contexts,
 )
+
+
+def _observe_calls(obj: Any, name: str) -> AbstractContextManager[mock.Mock]:
+    """Record calls while running the original kernel or dispatcher."""
+    return mock.patch.object(obj, name, wraps=getattr(obj, name))
 
 
 def _init_single_rank_nccl() -> torch.device:
@@ -5943,6 +5957,200 @@ class DistMoeKernelTest(unittest.TestCase):
                 f"{name} cosine similarity",
             )
         context.close()
+
+    def test_clamped_swiglu_nan_inputs_match_reference(self) -> None:
+        """Check exact BF16 values and NaN positions in the split gate and both gradients.
+
+        NaNs exercise the ordered clamp masks. Values at the limits check the
+        inclusive gradient convention, which ordinary random inputs rarely hit.
+        """
+        nan = float("nan")
+        x_TD = torch.tensor(
+            [[nan, 2, nan, 0, 7, 2]], device="cuda", dtype=torch.bfloat16
+        )
+        y_TD = torch.tensor(
+            [[1, nan, nan, 0, 7, -7]], device="cuda", dtype=torch.bfloat16
+        )
+        x_TD.requires_grad_()
+        y_TD.requires_grad_()
+        gate_TD = torch.where(x_TD.float() > 7, 7.0, x_TD.float())
+        # The native backward keeps both finite boundary gradients. Values
+        # beyond the interval and NaN contribute zero to the up gradient.
+        up_TD = torch.where(
+            (y_TD >= -7) & (y_TD <= 7),
+            y_TD.float(),
+            y_TD.detach().float().clamp(-7.0, 7.0),
+        )
+        expected_TD = (gate_TD * torch.sigmoid(1.702 * gate_TD) * (up_TD + 1.0)).to(
+            x_TD.dtype
+        )
+        grad_TD = torch.ones_like(expected_TD)
+        dx_TD, dy_TD = torch.autograd.grad(expected_TD, (x_TD, y_TD), grad_TD)
+
+        out_TD = swiglu_impl.swiglu_fwd(x_TD.detach(), y_TD.detach(), clamped=True)
+        gradients = swiglu_impl.swiglu_bwd(
+            grad_TD, x_TD.detach(), y_TD.detach(), clamped=True
+        )
+        torch.testing.assert_close(
+            (out_TD, *gradients),
+            (expected_TD, dx_TD, dy_TD),
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+
+    def test_clamped_swiglu_quantizers_preserve_nan_blocks(self) -> None:
+        """Compare fused MXFP8 gate and gradient producers to quantized split results.
+
+        Gate and up NaNs land in different scale blocks. Check every payload
+        and scale byte for the forward row and both gradient axes in Triton and CuTe.
+        """
+        x_TD = torch.full((128, 128), 2.0, dtype=torch.bfloat16, device="cuda")
+        y_TD = torch.ones_like(x_TD)
+        grad_TD = torch.ones_like(x_TD)
+        x_TD[0, 0] = float("nan")
+        y_TD[1, 32] = float("nan")
+        # The finite sigmoid rounds to one, so the BF16 split introduces no rounding.
+        h2_TD = swiglu_impl.swiglu_fwd(x_TD, y_TD, clamped=True, alpha=16.0)
+        dx_TD, dy_TD = swiglu_impl.swiglu_bwd(
+            grad_TD, x_TD, y_TD, clamped=True, alpha=16.0
+        )
+        dxy_T2D = torch.cat((dx_TD, dy_TD), dim=1)
+        self.assertTrue(h2_TD[0, 0].isnan() & h2_TD[1, 32].isnan())
+        self.assertEqual(h2_TD[-1, -1].item(), 4.0)
+        options = dict(
+            format_id=BlockScaledFormatId.MXFP8_E4M3.value,
+            axis_mask=(AxisMask.M | AxisMask.K).value,
+            scale_reduction_id=ScaleReduction.ONE_D.value,
+        )
+        triton_row = partial(
+            triton_quant.quantize_block_scaled,
+            format_id=options["format_id"],
+            layout_id=ScaleFactorLayoutId.NATURAL.value,
+            is_a=True,
+        )
+        cute_row = partial(
+            cute_quant.quantize_block_scaled,
+            format=_KernelBlockScaledFormat.MXFP8_E4M3,
+            layout=ScaleFactorLayout.NATURAL,
+        )
+        for quant, row in ((triton_quant, triton_row), (cute_quant, cute_row)):
+            forward = row(
+                x_TD,
+                producer_b=y_TD,
+                producer_id=BlockScaledProducer.SWIGLU_FWD.value,
+                clamped=True,
+                alpha=16.0,
+            )
+            axes = partial(quant.quantize_block_scaled_axes, **options)
+            backward = axes(
+                grad_TD,
+                producer_b=x_TD,
+                producer_c=y_TD,
+                producer_id=BlockScaledProducer.SWIGLU_BWD_DXY.value,
+                output_shape=dxy_T2D.shape,
+                source_cols=x_TD.size(1),
+                clamped=True,
+                alpha=16.0,
+            )
+            expected_axes = axes(dxy_T2D)
+            for axis, actual_axis, expected_axis in zip(
+                ("forward-row", "gradient-column", "gradient-row"),
+                (forward, *backward),
+                (row(h2_TD), *expected_axes),
+                strict=True,
+            ):
+                for part, actual, wanted in zip(
+                    ("payload", "scale"), actual_axis, expected_axis, strict=True
+                ):
+                    with self.subTest(backend=quant.__name__, axis=axis, part=part):
+                        torch.testing.assert_close(
+                            actual.view(torch.uint8),
+                            wanted.view(torch.uint8),
+                            rtol=0,
+                            atol=0,
+                        )
+
+    def test_bf16_clamped_nan_training_paths_match_reference(self) -> None:
+        """Compare routed outputs and four gradients for NaN gate and up weights.
+
+        Trace the fused forward and backward, the split backward at F=2880,
+        and the split forward used for clip counters. Require identical NaN
+        positions and exact finite BF16 results for these unit inputs.
+        """
+        for intermediate_dim, clip in ((256, False), (2880, False), (256, True)):
+            with self.subTest(intermediate_dim=intermediate_dim, clip=clip):
+                context, inputs, _, w13_EFD, w2_EDF = self._create_case(
+                    num_tokens=16,
+                    num_experts=2,
+                    top_k=1,
+                    hidden_dim=256,
+                    intermediate_dim=intermediate_dim,
+                    activation="swiglu_clamped",
+                    swiglu_alpha=16.0,
+                    inference=False,
+                )
+                try:
+                    x_TD, ids_TK, scores_TK = inputs
+                    with torch.no_grad():
+                        x_TD.fill_(1)
+                        scores_TK.fill_(1)
+                        w13_EFD.zero_()
+                        w13_EFD[:, 0, 0] = 2
+                        w13_EFD[:, intermediate_dim, 0] = 1
+                        w13_EFD[0, 0, 0] = float("nan")
+                        w13_EFD[1, intermediate_dim, 0] = float("nan")
+                        w2_EDF.copy_(
+                            torch.eye(
+                                256,
+                                intermediate_dim,
+                                device=x_TD.device,
+                                dtype=x_TD.dtype,
+                            )
+                        )
+                    leaves = (x_TD, scores_TK, w13_EFD, w2_EDF)
+                    for tensor in leaves:
+                        tensor.requires_grad_()
+                    refs = tuple(t.detach().clone().requires_grad_() for t in leaves)
+                    expected_TD = _reference_moe(
+                        refs[0], ids_TK, *refs[1:], clamped=True, swiglu_alpha=16.0
+                    )
+                    self.assertTrue(expected_TD.isnan().all())
+                    grad_TD = torch.ones_like(expected_TD)
+                    expected_TD.backward(grad_TD)
+                    options = dist_moe.ExecutionOptions(
+                        swiglu_clip_stats_out_3=torch.zeros(3, device=x_TD.device)
+                        if clip
+                        else None
+                    )
+                    with (
+                        _observe_calls(
+                            dist_grouped_gemm_impl, "dist_grouped_gemm_fprop_dispatch"
+                        ) as forward,
+                        _observe_calls(
+                            dist_grouped_gemm_impl,
+                            "dist_grouped_gemm_dgrad_swiglu_bwd_combine",
+                        ) as backward,
+                    ):
+                        actual_TD = dist_moe.routed_experts(
+                            *inputs, w13_EFD, w2_EDF, context, options=options
+                        )
+                        self.assertEqual(
+                            forward.call_args.kwargs["swiglu_h2"] is not None, not clip
+                        )
+                        actual_TD.backward(grad_TD)
+                        self.assertEqual(
+                            backward.call_count, int(intermediate_dim % 256 == 0)
+                        )
+                    torch.testing.assert_close(
+                        actual_TD, expected_TD, rtol=0, atol=0, equal_nan=True
+                    )
+                    for leaf, ref in zip(leaves, refs, strict=True):
+                        torch.testing.assert_close(
+                            leaf.grad, ref.grad, rtol=0, atol=0, equal_nan=True
+                        )
+                finally:
+                    context.close()
 
     def test_bf16_clamped_swiglu_matches_reference(self) -> None:
         """Clamped BF16 forward and backward match the PyTorch formula."""
