@@ -746,7 +746,7 @@ def _device_trap_if(condition, actual, capacity):
 
 
 @triton.jit
-def _triton_check_bounded_bf16_routes(
+def _triton_check_bounded_routes(
     routing_ptrs,
     rank: tl.constexpr,
     world: tl.constexpr,
@@ -758,6 +758,7 @@ def _triton_check_bounded_bf16_routes(
     BLOCK_WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
     CHECK_CAPACITY: tl.constexpr,
+    PAD_ROWS: tl.constexpr = 1,
 ):
     """Use the native shape and receive-limit diagnostics before the bounded peer scan."""
     if world > 1:
@@ -770,25 +771,61 @@ def _triton_check_bounded_bf16_routes(
         base = tl.load(routing_ptrs + src, mask=valid, other=0)
         ids = (base + header_bytes).to(tl.pointer_type(tl.int16))
         expert = tl.load(ids + lane % slots, mask=valid, other=-1).to(tl.int32)
-        mine = (expert >= rank * local_experts) & (expert < (rank + 1) * local_experts)
-        required = tl.sum(mine.to(tl.int32), 0)
+        if PAD_ROWS == 1:
+            mine = (expert >= rank * local_experts) & (
+                expert < (rank + 1) * local_experts
+            )
+            required = tl.sum(mine.to(tl.int32), 0)
+        else:
+            required = tl.full((), 0, tl.int32)
+            for local in tl.static_range(local_experts):
+                count = tl.sum((expert == rank * local_experts + local).to(tl.int32), 0)
+                required += tl.cdiv(count, PAD_ROWS) * PAD_ROWS
         _device_trap_if(required > capacity, required, capacity)
 
 
 @triton.jit
-def _triton_check_bf16_rank_totals(
+def _triton_check_rank_totals(
     totals,
     header_ok,
     rank,
     local: tl.constexpr,
     capacity: tl.constexpr,
     BLOCK: tl.constexpr,
+    CHUNKS: tl.constexpr = 1,
+    WORLD: tl.constexpr = 1,
+    PAD_ROWS: tl.constexpr = 1,
 ):
     """Check private histogram totals before a staged router derives peer pointers."""
-    device_trap_if((tl.load(header_ok) == 0) & (get_flat_tid() == 0))
+    if WORLD == 1:
+        mismatch = tl.load(header_ok) == 0
+    else:
+        peer = tl.arange(0, triton.next_power_of_2(WORLD))
+        mismatch = (
+            tl.sum(
+                (tl.load(header_ok + peer, mask=peer < WORLD, other=True) == 0).to(
+                    tl.int32
+                ),
+                0,
+            )
+            != 0
+        )
+    device_trap_if(mismatch & (get_flat_tid() == 0))
     expert = tl.arange(0, BLOCK)
-    count = tl.load(totals + rank * local + expert, mask=expert < local, other=0)
-    required = tl.sum(count, 0)
+    if CHUNKS == 1:
+        count = tl.load(totals + rank * local + expert, mask=expert < local, other=0)
+    else:
+        count = tl.full((BLOCK,), 0, tl.int32)
+        for start in range(0, CHUNKS, 32):
+            chunk = start + tl.arange(0, 32)
+            offset = chunk[:, None] * (WORLD * local) + rank * local + expert[None, :]
+            value = tl.load(
+                totals + offset,
+                mask=(chunk[:, None] < CHUNKS) & (expert[None, :] < local),
+                other=0,
+            )
+            count += tl.sum(value, 0)
+    required = tl.sum(tl.cdiv(count, PAD_ROWS) * PAD_ROWS, 0)
     _device_trap_if(required > capacity, required, capacity)
 
 

@@ -36,16 +36,14 @@ def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 def _view_byte_bounds(tensor: torch.Tensor) -> tuple[int, int]:
     """Return conservative half-open byte bounds for a PyTorch strided view."""
-    # PyTorch does not expose negative-stride tensors, so `data_ptr()` is the
+    # PyTorch does not expose negative-stride tensors, so the first element is the
     # lowest reachable address for the view.
     max_offset = sum(
         (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
     )
     element_size = tensor.element_size()
-    return (
-        tensor.data_ptr(),
-        tensor.data_ptr() + (max_offset + 1) * element_size,
-    )
+    start = tensor.const_data_ptr()
+    return start, start + (max_offset + 1) * element_size
 
 
 def _views_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:

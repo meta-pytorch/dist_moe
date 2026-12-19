@@ -23,7 +23,7 @@ from ._buffers import (
 from .kernels.config import num_sms_per_device
 from .kernels.pdl import pdl_launch_kwargs
 from .kernels.triton.dist_dispatch_routing_kernel import (
-    _triton_check_bounded_bf16_routes,
+    _triton_check_bounded_routes,
     _triton_clear_decode_routing_state,
     _triton_decode_dispatch_routing,
     _triton_dispatch_routing_combine,
@@ -45,7 +45,7 @@ def _check_bounded_bf16_routes(
     slots = world * tokens * topk
     check_capacity = slots > capacity
     if world > 1 or check_capacity:
-        _triton_check_bounded_bf16_routes[(1,)](
+        _triton_check_bounded_routes[(1,)](
             routing_buffer.buffer_ptrs_tensor,
             routing_buffer.hdl.rank,
             world,

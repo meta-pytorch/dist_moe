@@ -31,7 +31,7 @@ from .._buffers import (
 from .._routing_metadata import DistDispatchRoutingOutput, _routing_ptrs_capacity
 from ..kernels.triton.dist_dispatch_routing_kernel import (
     _triton_bf16_placement_from_scatter,
-    _triton_check_bf16_rank_totals,
+    _triton_check_rank_totals,
 )
 from . import launch as _launch
 
@@ -258,7 +258,7 @@ def staged_bf16_routes(
     prior_CE, totals_E = _launch(helion_routing.prefix_counts, counts_CE)
     # The public overflow diagnostic includes the actual receive rows. All
     # metadata above is rank-private and the compactor has not derived peer addresses.
-    _triton_check_bf16_rank_totals[(1,)](
+    _triton_check_rank_totals[(1,)](
         totals_E, headers_match_1, rank, local, capacity, triton.next_power_of_2(local)
     )
     sizes_E, before_E, recv_R = _launch(
