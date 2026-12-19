@@ -23,6 +23,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
+from packaging.markers import Marker
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 
@@ -32,6 +33,7 @@ _ALLOWED_IMPORT_ROOTS = frozenset(
         "cuda",
         "cutlass",
         "dist_moe",
+        "helion",
         "packaging",
         "torch",
         "triton",
@@ -304,20 +306,21 @@ class StaticPackageBoundaryTest(unittest.TestCase):
 class RuntimeDocumentationTest(unittest.TestCase):
     """Validate documentation that imports or executes the selected runtime."""
 
-    def test_package_import_does_not_require_tlx(self) -> None:
-        """Import the package while making the optional TLX module unavailable."""
+    def test_package_import_does_not_require_optional_kernels(self) -> None:
+        """Import the native package with the optional Helion and TLX modules unavailable."""
         program = """
 import importlib.abc
 import sys
 
-class BlockTlx(importlib.abc.MetaPathFinder):
+class BlockOptionalKernels(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "triton.language.extra.tlx":
-            raise ImportError("TLX intentionally unavailable")
+        if fullname in {"helion", "triton.language.extra.tlx"}:
+            raise ModuleNotFoundError(fullname, name=fullname)
         return None
 
-sys.meta_path.insert(0, BlockTlx())
+sys.meta_path.insert(0, BlockOptionalKernels())
 import dist_moe
+assert "dist_moe._helion" not in sys.modules
 """
         subprocess.run([sys.executable, "-c", program], check=True)
 
@@ -450,9 +453,20 @@ class DistributionArtifactTest(unittest.TestCase):
                 SpecifierSet(metadata["Requires-Python"]),
                 SpecifierSet(project["requires-python"]),
             )
+            expected = {Requirement(value) for value in project["dependencies"]}
+            extras = project.get("optional-dependencies", {})
+            self.assertEqual(set(metadata.get_all("Provides-Extra", [])), set(extras))
+            for extra, values in extras.items():
+                for value in values:
+                    requirement = Requirement(value)
+                    marker = f'extra == "{extra}"'
+                    if requirement.marker is not None:
+                        marker = f"({requirement.marker}) and {marker}"
+                    requirement.marker = Marker(marker)
+                    expected.add(requirement)
             self.assertEqual(
                 {Requirement(value) for value in metadata.get_all("Requires-Dist", [])},
-                {Requirement(value) for value in project["dependencies"]},
+                expected,
             )
 
     def test_sdist_contains_only_public_source_inputs(self) -> None:

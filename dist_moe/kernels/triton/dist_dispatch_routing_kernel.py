@@ -25,13 +25,13 @@ from .device_trap import device_trap_if
 
 
 @triton.jit
-def _trap_if_peer_token_counts_differ(
+def _check_peer_token_counts(
     routing_buffer_ptrs,
     num_tokens,
     world_size: tl.constexpr,
     BLOCK_WORLD_SIZE: tl.constexpr,
 ):
-    """Trap before routing when EP ranks publish different physical shapes."""
+    """Apply the native mismatch diagnostic and return uniform header agreement."""
     ranks = tl.arange(0, BLOCK_WORLD_SIZE)
     rank_mask = ranks < world_size
     routing_buffer_ptrs = routing_buffer_ptrs.to(tl.pointer_type(tl.uint64))
@@ -56,6 +56,20 @@ def _trap_if_peer_token_counts_differ(
         > 0
     )
     device_trap_if(mismatch & (get_flat_tid() == 0))
+    return ~mismatch
+
+
+@triton.jit
+def _trap_if_peer_token_counts_differ(
+    routing_buffer_ptrs,
+    num_tokens,
+    world_size: tl.constexpr,
+    BLOCK_WORLD_SIZE: tl.constexpr,
+):
+    """Apply the native mismatch diagnostic to one published routing group."""
+    _check_peer_token_counts(
+        routing_buffer_ptrs, num_tokens, world_size, BLOCK_WORLD_SIZE
+    )
 
 
 @triton.jit
@@ -729,6 +743,120 @@ def _device_trap_if(condition, actual, capacity):
         tl.device_print("required_receive_rows: ", actual)
         tl.device_print("total_scratch_capacity_rows: ", capacity)
     device_trap_if(should_trap)
+
+
+@triton.jit
+def _triton_check_bounded_routes(
+    routing_ptrs,
+    rank: tl.constexpr,
+    world: tl.constexpr,
+    tokens: tl.constexpr,
+    topk: tl.constexpr,
+    local_experts: tl.constexpr,
+    capacity: tl.constexpr,
+    header_bytes: tl.constexpr,
+    BLOCK_WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHECK_CAPACITY: tl.constexpr,
+    PAD_ROWS: tl.constexpr = 1,
+):
+    """Use the native shape and receive-limit diagnostics before the bounded peer scan."""
+    if world > 1:
+        _trap_if_peer_token_counts_differ(routing_ptrs, tokens, world, BLOCK_WORLD)
+    if CHECK_CAPACITY:
+        slots = tokens * topk
+        lane = tl.arange(0, BLOCK)
+        src = lane // slots
+        valid = src < world
+        base = tl.load(routing_ptrs + src, mask=valid, other=0)
+        ids = (base + header_bytes).to(tl.pointer_type(tl.int16))
+        expert = tl.load(ids + lane % slots, mask=valid, other=-1).to(tl.int32)
+        if PAD_ROWS == 1:
+            mine = (expert >= rank * local_experts) & (
+                expert < (rank + 1) * local_experts
+            )
+            required = tl.sum(mine.to(tl.int32), 0)
+        else:
+            required = tl.full((), 0, tl.int32)
+            for local in tl.static_range(local_experts):
+                count = tl.sum((expert == rank * local_experts + local).to(tl.int32), 0)
+                required += tl.cdiv(count, PAD_ROWS) * PAD_ROWS
+        _device_trap_if(required > capacity, required, capacity)
+
+
+@triton.jit
+def _triton_check_rank_totals(
+    totals,
+    header_ok,
+    rank,
+    local: tl.constexpr,
+    capacity: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNKS: tl.constexpr = 1,
+    WORLD: tl.constexpr = 1,
+    PAD_ROWS: tl.constexpr = 1,
+):
+    """Check private histogram totals before a staged router derives peer pointers."""
+    if WORLD == 1:
+        mismatch = tl.load(header_ok) == 0
+    else:
+        peer = tl.arange(0, triton.next_power_of_2(WORLD))
+        mismatch = (
+            tl.sum(
+                (tl.load(header_ok + peer, mask=peer < WORLD, other=True) == 0).to(
+                    tl.int32
+                ),
+                0,
+            )
+            != 0
+        )
+    device_trap_if(mismatch & (get_flat_tid() == 0))
+    expert = tl.arange(0, BLOCK)
+    if CHUNKS == 1:
+        count = tl.load(totals + rank * local + expert, mask=expert < local, other=0)
+    else:
+        count = tl.full((BLOCK,), 0, tl.int32)
+        for start in range(0, CHUNKS, 32):
+            chunk = start + tl.arange(0, 32)
+            offset = chunk[:, None] * (WORLD * local) + rank * local + expert[None, :]
+            value = tl.load(
+                totals + offset,
+                mask=(chunk[:, None] < CHUNKS) & (expert[None, :] < local),
+                other=0,
+            )
+            count += tl.sum(value, 0)
+    required = tl.sum(tl.cdiv(count, PAD_ROWS) * PAD_ROWS, 0)
+    _device_trap_if(required > capacity, required, capacity)
+
+
+@triton.jit
+def _triton_bf16_placement_from_scatter(
+    ptrs,
+    offsets,
+    peer_bases,
+    codes,
+    owners,
+    slots: tl.constexpr,
+    stride_bytes: tl.constexpr,
+    slab: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Recover each destination slot and its sole expert row from saved forward pointers."""
+    expert = tl.program_id(0)
+    row = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    start = tl.load(offsets + expert)
+    live = row < tl.load(offsets + expert + 1) - start
+    ptr = tl.load(ptrs + start + row, mask=live, other=0)
+    base0 = tl.load(peer_bases)
+    base1 = tl.load(peer_bases + 1)
+    rank1 = (ptr >= base1) & (ptr < base1 + slots * stride_bytes)
+    displacement = ptr - tl.where(rank1, base1, base0)
+    valid = live & (displacement >= 0) & (displacement < slots * stride_bytes)
+    slot = (displacement // stride_bytes).to(tl.int32)
+    code = tl.where(rank1, slots, 0) + slot
+    tag = expert * slab + row
+    tl.store(codes + tag, tl.where(valid, code, -1), mask=live)
+    tl.store(owners + code, tag, mask=valid)
 
 
 @triton.jit

@@ -78,6 +78,23 @@ identity with normal FP32 rounding, not bitwise independent-sigmoid parity.
 it controls the independent sigmoid only for other gate bounds. Plain and
 clamped SwiGLU retain their existing sigmoid precision policy.
 
+For short Helion inference on two real ranks, the checked router can also
+place E4M3 input rows and their E8M0 scale atoms directly into the expert
+slab. Each rank can publish up to 32 token/expert slots on this path. Rows
+within each expert follow source-rank and then slot order, followed by
+zero padding up to its 128-row block. The router checks the peer headers
+and requires enough backing for every possible nonempty expert.
+
+For ordinary and clamped SwiGLU, a real two-rank Helion context can prepare a
+256 KiB FP32 gate table per rank when its configured maximum fits the checked
+routing classifier and the planned receive capacity holds at least one
+padded expert block. The context requires a hidden dimension divisible by
+256. Interleaved G8 W13 indexes the table with the rounded BF16 gate bits
+and applies the up operation directly.
+It accepts either the router-placed slab or the regular separately gathered
+slab. Canonical W13 and contexts sized for chunked routing use their usual
+activation kernels. The context allocates its table before CUDA graph capture.
+
 `dist_moe.plan_memory()` exposes the padded row bound used by the planner and
 grouped GEMMs. For example, 16 local tokens, top-2 routing, two local experts,
 EP=2, and capacity factor 1 produce 32 logical rows. Each local expert can add
@@ -140,6 +157,25 @@ config = dataclasses.replace(
 )
 ```
 
+With the `helion` extra installed, select `backend="helion"` and leave
+`block_scaled.kernel_config=None` to run the staged MXFP8 experts on one
+or two SM103 ranks. Each rank owns two to eight experts. Helion uses
+precise gating in training and inference, which requires
+`block_scaled.fast_math=False`. Training uses the same registration,
+activation-slot and weight-gradient destination contracts.
+The input gather produces both row- and column-quantized operands. The gate
+stores H2's column operand, and W2 writes directly to the combine buffers.
+Backward gathers the published weighted gradients, reads the saved or
+recomputed column operands, and writes W13's input gradients directly to the
+dispatch buffers. With functional gradients, each projection can compute its
+weight gradient alongside its input gradient. A stream owned by the context
+waits for gradient quantization and rejoins the calling stream before that
+projection returns. Parameter accumulators and callback-provided destinations
+keep their serial order. For plain two-route inference with BF16 expert rows,
+PDL and the default fused FP32 weighting, Helion
+uses a packed return kernel at up to 128 tokens per rank and 4096 hidden columns.
+The native reducer handles longer and wider returns.
+
 <a id="reuse-the-two-rank-example"></a>
 ## Reuse the two-rank example
 
@@ -193,7 +229,7 @@ the prepared tensor identities stable across FSDP unshard cycles without
 retaining a full-size private workspace in the persistent prepared state.
 
 ```python
-prepared_w13 = dist_moe.prepare_block_scaled_weight(w13_E2FD, config.block_scaled)
+prepared_w13 = dist_moe.prepare_block_scaled_weight(w13_E2FD.flatten(1, 2), config.block_scaled)
 prepared_w2 = dist_moe.prepare_block_scaled_weight(w2_EDF, config.block_scaled)
 output_TD = dist_moe.routed_experts(
     x_TD,
@@ -205,7 +241,7 @@ output_TD = dist_moe.routed_experts(
 )
 
 # Refill the same graph-stable storage after a later weight unshard.
-dist_moe.prepare_block_scaled_weight(w13_E2FD, config.block_scaled, out=prepared_w13)
+dist_moe.prepare_block_scaled_weight(w13_E2FD.flatten(1, 2), config.block_scaled, out=prepared_w13)
 dist_moe.prepare_block_scaled_weight(w2_EDF, config.block_scaled, out=prepared_w2)
 ```
 
@@ -279,12 +315,12 @@ fuse_swiglu=True)` for W13. This quantizes canonical BF16 weights before
 interleaving their qdata and natural scale rows in groups of eight. W2 remains
 ordinary forward preparation. The inference kernel then emits SwiGLU directly
 and may select compact decode or scheduler-relay policies using its shape and
-capacity. The context owns the complete physical operand layout; no separate
-activation allocation or host read of route counts is needed. The option is
-not accepted by the staged pipeline or a training context. Default preparation
-remains concatenated, and training refill still preserves quantized storage.
+capacity. Native Mega inference reserves its physical operands in the context.
+Native staged inference and training use concatenated weights. Helion
+inference can consume the prepared G8 layout in either pipeline. Training
+refill preserves the quantized storage.
 
-Device-only Mega inference binds aligned static scratch views and skips the
+Device-only native Mega inference binds aligned static scratch views and skips the
 unused per-call `get_forward_plan()` launch and received-count clone. Routing
 still produces GPU counts and pointers for the expert kernels. Tensor-map
 selection remains internal: source admission uses host maps when the geometry
@@ -348,8 +384,8 @@ In inference the registered op launches this chain with programmatic dependent
 launch (`kernels/pdl.py`), as the BF16 op does: the PDL-capable Triton kernels
 (routing publish, EP barriers, routing, `scale_and_sum`) wait for their
 predecessor before their first global read or write and overlap its tail. The
-CuTe kernels (activation quantization, Mega) launch without PDL. Data order is
-unchanged.
+packed Helion return also waits for its predecessor. Activation quantization
+and the native CuTe Mega kernels launch without PDL.
 
 Training quantizes after peer gather. Source-side quantization would not remove
 the column-oriented WGRAD work: the expert rank still needs scales grouped
