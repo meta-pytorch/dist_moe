@@ -82,7 +82,8 @@ the segment sizes and private pool IDs. Sum `total_size` for segments whose
 `segment_pool_id` matches `graph.pool()` to measure one captured graph's pool.
 
 Block-scaled experts also hold rank-private route placement, quantized
-payloads and scales. The MXFP8 projection uses one byte per E4M3 value
+payloads and scales. NVFP4 stores two E2M1 values per payload byte
+and a scale byte for each group of 16. The MXFP8 projection uses one byte per E4M3 value
 plus one scale byte per group of 32. The gate/up projection can also
 materialize BF16 rows before requantization. These workspace sizes use
 a separate slab for each local expert. Its height is

@@ -132,8 +132,9 @@ For supported Mega inference, `fuse_swiglu=True` prepares W13 in adjacent gate/u
 of eight. Quantization happens before that rearrangement, so each canonical
 16-value scale group is preserved. Qdata and natural scale rows are rearranged
 together, then the scales are converted to blocked storage. W2 is never
-interleaved. The default remains concatenated for both pipelines; interleaved
-preparation is rejected for staged execution and training. Preparation itself
+interleaved. G8 preparation requires a Mega inference policy. A native staged
+context uses concatenated W13. A Helion inference context requires G8 W13
+and can consume it with either pipeline. Preparation itself
 is a registered operation with metadata-only FakeTensor outputs.
 Offset-backed G8 execution has additional source admission limits; preparation
 does not promise that every VMM-configured Mega shape can consume this layout.
@@ -201,8 +202,8 @@ local token results `A/B`; rank 1 performs the symmetric work for `C/D`.
 
 Only one of the staged pair or the Mega launch executes. Both consume the same
 prepared row format, routing metadata, and packed symmetric dispatch rows.
-Scratch binding follows the context/pipeline contract above; G8 is Mega-only
-and remains subject to its source topology and offset restrictions.
+Native scratch binding follows the context/pipeline contract above. Native G8
+execution requires Mega and its documented topology and offset restrictions.
 
 <a id="understand-the-packed-dispatch-row"></a>
 ## Understand the packed dispatch row
@@ -223,6 +224,14 @@ consumer GEMM follows the pointer, loads the packed row, and applies its token
 and expert global-scale factors during FP32 accumulation. The row remains in
 the producing rank's symmetric allocation; it is not copied into a second
 peer-owned BF16 tensor.
+
+With `backend="helion"`, W13 reads packed values, blocked scales and row
+inverses arranged by local expert. The checked two-rank route fills those
+fields directly for 256-row expert slabs with up to 256 slots per source.
+It also fills 128-row slabs when each source has at most 32 slots and
+receive capacity covers every possible active expert. Before copying,
+the route checks the two token counts and, for 256-row slabs, the padded
+receive extent. Other shapes use a separate gather.
 
 <a id="choose-staged-or-mega"></a>
 ## Choose staged or Mega

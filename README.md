@@ -92,7 +92,7 @@ Helion rejects plans that require physical VMM host spill.
 With Helion 1.6.4, use `backend="native"` if clamped SwiGLU inputs can
 contain NaNs. BF16 backward in that release can return a nonzero up
 gradient for a NaN up input.
-MXFP8 training and inference can replace NaNs
+MXFP8 training and inference, as well as NVFP4 G8 inference, can replace NaNs
 with finite clamp bounds.
 
 The Helion BF16 inference path takes ordinary contiguous expert weights. It requires
@@ -117,6 +117,11 @@ For MXFP8 training, set `inference=False` and use the default precise gate
 planner, including conditional recomputation, and support raw or
 training-prepared 32×32 weights. Both pipeline settings use this path.
 Autograd computes gradients for the input, routing scores and both weights.
+
+The Helion NVFP4 G8 path supports SwiGLU and clamped SwiGLU inference on SM103.
+NVFP4 requires prepared weights. For Helion, prepare W13 with the Mega
+layout and `fuse_swiglu=True`. Prepare W2 with its ordinary layout. Both staged and Mega Helion inference
+contexts reuse these operands and the public symmetric communication buffers.
 
 ### Verify the installation
 

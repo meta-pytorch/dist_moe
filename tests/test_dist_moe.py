@@ -1871,6 +1871,30 @@ class DistMoeConfigTest(unittest.TestCase):
                 fast_math=True,
             )
 
+    def test_helion_checked_packed_input_bounds(self) -> None:
+        """Distinguish the checked NVFP4 wire and shorter MXFP8 slabs without a GPU."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion.blockscaled import _packed_input_layout
+
+        nv = dist_moe.BlockScaledFormat.NVFP4
+        mx = dist_moe.BlockScaledFormat.MXFP8_E4M3
+        # D=3584. Each NV row holds 448 packed words, 56 scale words and one inverse.
+        self.assertEqual(
+            _packed_input_layout(nv, 256, 4, 256, 640, 7168, 2032), (448, 505)
+        )
+        self.assertIsNone(_packed_input_layout(nv, 256, 4, 256, 640, 7168, 2016))
+        self.assertIsNone(_packed_input_layout(nv, 257, 4, 256, 640, 7168, 2032))
+        self.assertEqual(
+            _packed_input_layout(nv, 32, 4, 128, 512, 7168, 2032), (448, 505)
+        )
+        self.assertIsNone(_packed_input_layout(nv, 33, 4, 128, 512, 7168, 2032))
+        self.assertIsNone(_packed_input_layout(nv, 32, 4, 128, 384, 7168, 2032))
+        self.assertIsNone(_packed_input_layout(nv, 256, 4, 256, 640, 256, 80))
+        self.assertEqual(
+            _packed_input_layout(mx, 32, 4, 128, 512, 7168, 3696), (896, 924)
+        )
+        self.assertIsNone(_packed_input_layout(mx, 32, 4, 128, 384, 7168, 3696))
+
     def test_helion_mega_does_not_reserve_native_operands(self) -> None:
         """A device-resolved Helion inference plan excludes the private native Mega workspace."""
         config = _small_config(
@@ -3515,16 +3539,28 @@ class DistMoeKernelTest(unittest.TestCase):
 
     @_requires_helion(block_scaled=True)
     def test_helion_blockscaled_inference_preserves_cow_sources(self) -> None:
-        """MXFP8 replay matches ordinary inputs bitwise and preserves COW addresses."""
+        """MXFP8 and NVFP4 replay match ordinary inputs bitwise and preserve COW addresses."""
         _init_single_rank_nccl()
-        self._check_helion_cow_sources(dist_moe.BlockScaledConfig())
+        for policy in (
+            dist_moe.BlockScaledConfig(),
+            dist_moe.BlockScaledConfig(
+                format=dist_moe.BlockScaledFormat.NVFP4, pipeline="mega"
+            ),
+        ):
+            with self.subTest(format=policy.format):
+                self._check_helion_cow_sources(policy)
 
     def _check_helion_cow_sources(self, policy: dist_moe.BlockScaledConfig) -> None:
         """Compare ordinary and COW inputs, including nonzero offsets and odd strides."""
         ctx, (source, routes, scores), _, w13, w2 = self._create_case(
             num_tokens=16, inference=True, backend="helion", block_scaled=policy
         )
-        up = dist_moe.prepare_block_scaled_weight(w13, policy, inference=True)
+        up = dist_moe.prepare_block_scaled_weight(
+            w13,
+            policy,
+            inference=True,
+            fuse_swiglu=policy.format == dist_moe.BlockScaledFormat.NVFP4,
+        )
         down = dist_moe.prepare_block_scaled_weight(w2, policy, inference=True)
         # Nonzero offsets make a storage-base address alone incorrect.
         views = [
@@ -6880,6 +6916,52 @@ class DistMoeKernelTest(unittest.TestCase):
                 replayed_outputs.append(actual_TD)
             self.assertFalse(torch.equal(replayed_outputs[0], replayed_outputs[1]))
 
+    def test_blockscaled_preflight_checks_each_weight_format(self) -> None:
+        """Native fake preflight rejects raw FP4 and mismatched formats in either projection."""
+        for target, other in (
+            (dist_moe.BlockScaledFormat.NVFP4, dist_moe.BlockScaledFormat.MXFP8_E4M3),
+            (dist_moe.BlockScaledFormat.MXFP8_E4M3, dist_moe.BlockScaledFormat.NVFP4),
+        ):
+            policy = dist_moe.BlockScaledConfig(format=target, pipeline="mega")
+            ctx, inputs, _, w13_EFD, w2_EDF = self._create_case(
+                inference=True, block_scaled=policy
+            )
+            prepare = partial(dist_moe.prepare_block_scaled_weight, inference=True)
+            wrong = dataclasses.replace(policy, format=other)
+            up = prepare(w13_EFD, policy, fuse_swiglu=True)
+            down = prepare(w2_EDF, policy)
+            bad_up = prepare(w13_EFD, wrong, fuse_swiglu=True)
+            bad_down = prepare(w2_EDF, wrong)
+            with FakeTensorMode(allow_non_fake_inputs=True):
+                if target == dist_moe.BlockScaledFormat.NVFP4:
+                    with self.assertRaisesRegex(ValueError, "pre-quantized weights"):
+                        dist_moe.routed_experts(*inputs, w13_EFD, w2_EDF, ctx)
+                for name, pair in (("W13", (bad_up, down)), ("W2", (up, bad_down))):
+                    with (
+                        self.subTest(target=target, weight=name),
+                        self.assertRaisesRegex(ValueError, "prepared weight format"),
+                    ):
+                        dist_moe.routed_experts(*inputs, *pair, ctx)
+
+    @_requires_helion(block_scaled=True)
+    def test_helion_nvfp4_preflight_requires_g8(self) -> None:
+        """Reject raw NVFP4 and canonical prepared W13 during fake preflight."""
+        policy = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.NVFP4, pipeline="mega"
+        )
+        ctx, inputs, _, w13_EFD, w2_EDF = self._create_case(
+            backend="helion", inference=True, block_scaled=policy
+        )
+        weights = [
+            dist_moe.prepare_block_scaled_weight(w, policy, inference=True)
+            for w in (w13_EFD, w2_EDF)
+        ]
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            with self.assertRaisesRegex(ValueError, "pre-quantized weights"):
+                dist_moe.routed_experts(*inputs, w13_EFD, w2_EDF, ctx)
+            with self.assertRaisesRegex(ValueError, "fuse_swiglu=True"):
+                dist_moe.routed_experts(*inputs, *weights, ctx)
+
     def test_nvfp4_inference_cuda_graph_matrix_matches_eager(self) -> None:
         """Match staged/Mega and plain/clamped NVFP4 replay to eager bitwise."""
         for pipeline in ("staged", "mega"):
@@ -9956,6 +10038,134 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 torch.testing.assert_close(decoded, general, rtol=0, atol=0)
         finally:
             context.close()
+
+    @_requires_helion(2, block_scaled=True)
+    @with_comms
+    def test_helion_nvfp4_g8_inference_exercises_peer_paths(self) -> None:
+        """Compare G8 FP4 inference with the dense reference across real peer ranks.
+
+        A clamped gate and fully padded peer exercise both FP4 quantizers
+        and the final BF16 peer placement with the native FP4 tolerances.
+        A skewed route from both sources spans two payload tiles and the second
+        128-row block of an expert slab.
+        Compare checked route metadata with the copied route and the joined
+        input with the separate gather for every packed value, scale and inverse.
+        Each projection launches one field gather only when routing left its
+        input unpacked.
+        """
+        from dist_moe._helion import blockscaled, nvfp4
+        from helion.dist_moe.kernels import helion_nvfp4_g8
+
+        route = blockscaled.route
+
+        def compare_routes(ids, buffers, group, *args, **kwargs):
+            """Compare ordered tables after rebasing the prior gather onto the peer wire."""
+            direct = route(ids, buffers, group, *args, **kwargs)
+            self.assertIsNone(direct.peer_copy)
+            self.assertEqual(
+                direct.packed_input is not None,
+                ids.size(0) in (8, 16, 128),
+            )
+            copied = route(ids, buffers, group, *args)
+            self.assertIsNotNone(copied.peer_copy)
+            for field in (
+                "num_tokens_per_local_experts",
+                "num_tokens_per_rank",
+                "expert_offsets",
+                "route_codes",
+                "inverse_owners",
+                "atom_rows",
+            ):
+                torch.testing.assert_close(
+                    getattr(direct, field), getattr(copied, field)
+                )
+            end = int(direct.expert_offsets[-1])
+            torch.testing.assert_close(
+                direct.scatter_ptrs[:end], copied.scatter_ptrs[:end]
+            )
+            # The old gather points into the local copy of the peer's wire.
+            # Rebase just those addresses to compare both sources and null padding.
+            base = copied.peer_copy.data_ptr()
+            original = buffers.dispatch.buffer_ptrs_tensor[1 - dist.get_rank(group)]
+            ptr = copied.fwd_gather_ptrs[:end]
+            in_copy = (ptr >= base) & (ptr < base + copied.peer_copy.nbytes)
+            expected = torch.where(in_copy, original + (ptr - base), ptr)
+            torch.testing.assert_close(direct.fwd_gather_ptrs[:end], expected)
+            if direct.packed_input is not None:
+                hidden = args[2] // 2
+                payload, scales = hidden // 8, hidden // 64
+                if hidden == 3584 and dist.get_rank(group) == 0:
+                    codes = direct.route_codes
+                    slots = ids.numel()
+                    mixed = ((codes >= 0) & (codes < slots)).any(dim=1) & (
+                        codes >= slots
+                    ).any(dim=1)
+                    self.assertTrue(mixed.any())
+                    if ids.size(0) == 128:
+                        self.assertTrue(((codes >= 0).sum(dim=1).gt(128) & mixed).any())
+                # The separate gather only writes experts with allocated atoms.
+                reference = direct.packed_input.clone()
+                blockscaled.launch(
+                    helion_nvfp4_g8.gather_peer_row_fields,
+                    reference,
+                    reference[: payload + scales + 1],
+                    direct.fwd_gather_ptrs,
+                    direct.expert_offsets,
+                    direct.route_codes.size(1),
+                    payload,
+                    scales,
+                    True,
+                    0,
+                    direct.atom_rows,
+                    False,
+                )
+                self.assertTrue(torch.equal(direct.packed_input, reference))
+            return direct
+
+        experts = nvfp4.experts
+
+        def check_gather_launches(w13, w2, routes, *args, **kwargs):
+            """Check that only an unpacked input needs a separate field gather."""
+            with _observe_calls(nvfp4, "launch") as launches:
+                result = experts(w13, w2, routes, *args, **kwargs)
+            gathers = sum(
+                call.args[0] is helion_nvfp4_g8.gather_peer_row_fields
+                for call in launches.call_args_list
+            )
+            self.assertEqual(gathers, int(routes.packed_input is None))
+            return result
+
+        with (
+            mock.patch.object(
+                blockscaled, "route", side_effect=compare_routes
+            ) as calls,
+            mock.patch.object(
+                nvfp4, "experts", side_effect=check_gather_launches
+            ) as projections,
+        ):
+            run = partial(
+                self._run_two_rank_numerics,
+                dist_moe.BlockScaledConfig(
+                    format=dist_moe.BlockScaledFormat.NVFP4, pipeline="mega"
+                ),
+                backend="helion",
+                inference=True,
+                fuse_swiglu=True,
+            )
+            run(activation="swiglu_clamped", padding_rank=1)
+            run(
+                hidden_dim=3584, skewed_routing=True, device_scratch_capacity_factor=1.5
+            )
+            # Exercise one and two payload tiles and a route above the short-slot bound.
+            for tokens, width in ((16, 256), (8, 3584), (32, 1024)):
+                run(num_tokens=tokens, hidden_dim=width, skewed_routing=tokens == 8)
+        self.assertEqual(projections.call_count, calls.call_count)
+        cases = {
+            (call.args[0].size(0), call.args[5] // 2) for call in calls.call_args_list
+        }
+        self.assertEqual(
+            cases, {(128, 1024), (128, 3584), (16, 256), (8, 3584), (32, 1024)}
+        )
 
     @with_comms
     def test_nvfp4_inference_exercises_peer_paths(self) -> None:

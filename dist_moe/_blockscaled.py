@@ -3045,8 +3045,7 @@ def _run_blockscaled_eager(
         topk_scores_TK=topk_scores_TK,
         inference_mode=inference_mode,
         zero_out_padded_callback_inputs=zero_out_padded_callback_inputs,
-        helion_inference_reducer=blockscaled_cfg.helion
-        and blockscaled_cfg.format == BlockScaledFormat.MXFP8_E4M3,
+        helion_inference_reducer=blockscaled_cfg.helion,
     )
     _validate_fused_blockscaled_mode(
         blockscaled_cfg,
@@ -3814,9 +3813,7 @@ def _block_scaled_forward_op(
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
         inference_mode=context.config.inference,
-        helion_inference_reducer=context.config.backend == "helion"
-        and context.config.block_scaled is not None
-        and context.config.block_scaled.format == BlockScaledFormat.MXFP8_E4M3,
+        helion_inference_reducer=context.config.backend == "helion",
     )
     # Registered-op inference launches its kernel chain with PDL (kernels/pdl.py),
     # as the BF16 op does. The PDL-capable Triton kernels overlap their launch.
@@ -4723,6 +4720,13 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
     prepared_w13 = w13_weight if isinstance(w13_weight, PreparedWeight) else None
     prepared_w2 = w2_weight if isinstance(w2_weight, PreparedWeight) else None
     interleaved_fc13 = prepared_w13 is not None and prepared_w13._interleaved_fc13
+    if policy.format == BlockScaledFormat.NVFP4:
+        if prepared_w13 is None or prepared_w2 is None:
+            raise ValueError("fused NVFP4 requires pre-quantized weights")
+        if context.config.backend == "helion" and not interleaved_fc13:
+            raise ValueError(
+                "prepare NVFP4 W13 with fuse_swiglu=True for Helion G8 inference"
+            )
     if prepared_w2 is not None and prepared_w2._interleaved_fc13:
         raise ValueError("interleaved prepared W13 cannot be used as W2")
     if interleaved_fc13 and (save_for_backward or not context.config.inference):

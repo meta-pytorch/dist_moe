@@ -408,10 +408,11 @@ class Config:
             compute-weight dtype.
         backend: Expert kernel implementation. The default is native. The
             optional Helion backend supports BF16 training and inference on
-            SM100/SM103, and MXFP8 training and inference on SM103. It uses
-            device-resident scratch and its own GEMM scheduling. Both precisions
-            require hidden width divisible by 256 and intermediate width divisible
-            by 128. BF16 uses row-major weights and supports training clip statistics.
+            SM100/SM103, MXFP8 training and inference on SM103, and NVFP4
+            inference on SM103. It uses device-resident scratch and its own
+            GEMM scheduling. All three precisions require hidden width divisible
+            by 256 and intermediate width divisible by 128. BF16 uses row-major
+            weights and supports training clip statistics.
             See the README for block-scaled weight layouts.
             With Helion 1.6.4 use native for clamped SwiGLU with NaN inputs.
         inference: Whether the context is permanently specialized for
@@ -454,8 +455,6 @@ class Config:
             raise ValueError(f"unknown expert backend: {self.backend!r}")
         if self.backend == "helion":
             if self.block_scaled is not None:
-                if self.block_scaled.format is not BlockScaledFormat.MXFP8_E4M3:
-                    raise ValueError("Helion block-scaled execution supports MXFP8")
                 if self.block_scaled.kernel_config is not None:
                     raise ValueError(
                         "native block-scaled kernel tuning requires backend='native'"
@@ -4391,6 +4390,9 @@ def routed_experts(  # noqa: C901
         assert isinstance(w2_weight, PreparedWeight)
         w13_weight._validate_device(x_TD.device)
         w2_weight._validate_device(x_TD.device)
+        expected_format = context.config.block_scaled.format
+        if w13_weight.format != expected_format or w2_weight.format != expected_format:
+            raise ValueError("prepared weight format does not match the context")
         w13_EFD, w2_EDF = _reshape_weights(
             w13_weight.source,
             w2_weight.source,
