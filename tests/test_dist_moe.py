@@ -3513,6 +3513,156 @@ class DistMoeKernelTest(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertTrue(torch.all(activation == 0xA5))
 
+    @_requires_helion(block_scaled=True)
+    def test_helion_blockscaled_inference_preserves_cow_sources(self) -> None:
+        """MXFP8 replay matches ordinary inputs bitwise and preserves COW addresses."""
+        _init_single_rank_nccl()
+        self._check_helion_cow_sources(dist_moe.BlockScaledConfig())
+
+    def _check_helion_cow_sources(self, policy: dist_moe.BlockScaledConfig) -> None:
+        """Compare ordinary and COW inputs, including nonzero offsets and odd strides."""
+        ctx, (source, routes, scores), _, w13, w2 = self._create_case(
+            num_tokens=16, inference=True, backend="helion", block_scaled=policy
+        )
+        up = dist_moe.prepare_block_scaled_weight(w13, policy, inference=True)
+        down = dist_moe.prepare_block_scaled_weight(w2, policy, inference=True)
+        # Nonzero offsets make a storage-base address alone incorrect.
+        views = [
+            _offset_copy(source, 8),
+            _offset_copy(routes, 1),
+            _offset_copy(scores, 1),
+        ]
+        x, ids, cow_scores = (v._lazy_clone() for v in views)
+        inputs = (x, ids, cow_scores)
+        pointers = tuple(v.const_data_ptr() for v in inputs)
+
+        def assert_sources() -> None:
+            """Check the COW activation, ID and score addresses without materializing them."""
+            self.assertTrue(all(torch._C._is_cow_tensor(v) for v in inputs))
+            self.assertEqual(tuple(v.const_data_ptr() for v in inputs), pointers)
+
+        def run(
+            x_TD: torch.Tensor, ids_TK: torch.Tensor, scores_TK: torch.Tensor
+        ) -> torch.Tensor:
+            """Execute publication and the reduction with an explicit score input."""
+            return dist_moe.routed_experts(x_TD, ids_TK, scores_TK, up, down, ctx)
+
+        expected = run(source, routes, scores)
+        torch.testing.assert_close(run(*inputs), expected, rtol=0, atol=0)
+        assert_sources()
+        independent = scores.clone()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run(*inputs)
+            run(x, ids, independent)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                result = run(*inputs)
+                changed = run(x, ids, independent)
+        torch.cuda.current_stream().wait_stream(stream)
+        assert_sources()
+        independent.mul_(0.5)
+        expected_changed = run(source, routes, independent)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_sources()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        torch.testing.assert_close(changed, expected_changed, rtol=0, atol=0)
+        self.assertFalse(torch.equal(changed, result))
+        del graph
+        hidden = source.size(1)
+        expected_row = run(source[:1], routes[:1], scores[:1])
+        # A two-byte storage slice keeps the first word aligned at offset 7.
+        # A sliced UntypedStorage cannot itself be lazy-cloned.
+        for use_cow, byte_shift, offset in (
+            (False, 0, 0),
+            (True, 0, 0),
+            (False, 2, 7),
+            (True, 0, 7),
+        ):
+            with self.subTest(cow=use_cow, byte_shift=byte_shift, offset=offset):
+                backing = source.new_empty(2 * (hidden + 1))
+                storage = backing.untyped_storage()
+                if byte_shift:
+                    storage = storage[byte_shift:]
+                odd = source.new_empty(0).set_(
+                    storage, offset, (1, hidden), (hidden + 1, 1)
+                )
+                odd.copy_(source[:1])
+                row = odd._lazy_clone() if use_cow else odd
+                address = odd.const_data_ptr()
+                if byte_shift:
+                    self.assertEqual(address % 16, 0)
+                self.assertTrue(row.is_contiguous())
+                self.assertEqual(row.stride(), (hidden + 1, 1))
+                self.assertEqual(row.storage_offset(), offset)
+                actual_row = run(row, routes[:1], scores[:1])
+                torch.testing.assert_close(actual_row, expected_row, rtol=0, atol=0)
+                self.assertEqual(torch._C._is_cow_tensor(row), use_cow)
+                self.assertEqual(row.const_data_ptr(), address)
+                self.assertEqual(odd.const_data_ptr(), address)
+        ctx.close()
+
+    @_requires_helion(block_scaled=True)
+    def test_mxfp8_training_quantizes_offset_weight_storage(self) -> None:
+        """An aligned address can still have an odd BF16 offset for the int64 dtype view."""
+        from dist_moe._helion.mxfp8_training import prepare_weight
+
+        src = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16)
+        storage = src.new_empty(src.numel() + 8).untyped_storage()[2:]
+        offset = src.new_empty(0).set_(storage, 3, src.shape, src.stride())
+        offset.copy_(src)
+        self.assertTrue(offset.is_contiguous())
+        self.assertEqual(offset.const_data_ptr() % 8, 0)
+        self.assertEqual(offset.storage_offset() % 4, 3)
+        for actual, expected in zip(
+            prepare_weight(offset), prepare_weight(src), strict=True
+        ):
+            torch.testing.assert_close(
+                actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
+            )
+
+    @_requires_helion(block_scaled=True)
+    def test_prepared_weights_match_context_before_publication(self) -> None:
+        """Reject either mismatched projection before publication and compare FP32 source owners bitwise."""
+        _init_single_rank_nccl()
+        policy = dist_moe.BlockScaledConfig(pipeline="staged")
+        ctx, inputs, _, w13, w2 = self._create_case(
+            num_tokens=1, backend="helion", block_scaled=policy
+        )
+        prepare = partial(
+            dist_moe.prepare_block_scaled_weight, config=policy, inference=True
+        )
+        up, down = prepare(w13), prepare(w2)
+        wrong_up = prepare(w13.repeat(1, 1, 2))
+        wrong_down = prepare(w2.repeat(1, 2, 1))
+        for name, first, second in (("W13", wrong_up, down), ("W2", up, wrong_down)):
+            with (
+                self.subTest(projection=name),
+                mock.patch(
+                    "dist_moe._helion.mxfp8.publish",
+                    side_effect=AssertionError(
+                        "invalid projection reached publication"
+                    ),
+                ),
+                self.assertRaisesRegex(ValueError, "hidden dimensions"),
+            ):
+                dist_moe.routed_experts(*inputs, first, second, ctx)
+
+        expected = dist_moe.routed_experts(*inputs, up, down, ctx)
+        actual = dist_moe.routed_experts(
+            *inputs, up._with_source(w13.float()), down._with_source(w2.float()), ctx
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        native, _, _, _, _ = self._create_case(num_tokens=1, block_scaled=policy)
+        mega = dist_moe.BlockScaledConfig(pipeline="mega")
+        fused_up = dist_moe.prepare_block_scaled_weight(
+            w13, mega, inference=True, fuse_swiglu=True
+        )
+        with self.assertRaisesRegex(ValueError, "requires the Mega inference pipeline"):
+            dist_moe.routed_experts(*inputs, fused_up, down, native)
+
     def test_fused_publication_preserves_cow_inputs_in_cuda_graph(self) -> None:
         """Read-only publication inputs retain COW storage in eager and replay."""
         x_base = torch.randn(8, 128, dtype=torch.bfloat16, device="cuda")
@@ -4039,7 +4189,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     dist_moe.routed_experts(*tensors, w13, w2, context)
 
     def test_prepared_weights_accept_bounded_token_shape(self) -> None:
-        """Prepared MXFP8 inference accepts a call below context capacity."""
+        """Prepared MXFP8 accepts bounded BF16 inputs and rejects invalid wire dtypes."""
         policy = dist_moe.BlockScaledConfig()
         context, case_a, _, w13_EFD, w2_EDF = self._create_case(
             inference=True,
@@ -4070,6 +4220,33 @@ class DistMoeKernelTest(unittest.TestCase):
                 options=dist_moe.ExecutionOptions(validate_expert_ids=True),
             )
         self.assertEqual(actual_TD.shape, short_x_TD.shape)
+        for x_TD, ids_TK, scores_TK, error in (
+            (short_x_TD.half(), short_expert_ids_TK, short_scores_TK, "x_TD"),
+            (short_x_TD, short_expert_ids_TK.float(), short_scores_TK, "expert_ids"),
+            (short_x_TD, short_expert_ids_TK, short_scores_TK.half(), "scores"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(TypeError, error):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, prepared_w13, prepared_w2, context
+                )
+        with self.assertRaisesRegex(ValueError, "same CUDA device"):
+            dist_moe.routed_experts(
+                short_x_TD,
+                short_expert_ids_TK.cpu(),
+                short_scores_TK,
+                prepared_w13,
+                prepared_w2,
+                context,
+            )
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            dist_moe.routed_experts(
+                short_x_TD,
+                short_expert_ids_TK,
+                short_scores_TK.T.contiguous().T,
+                prepared_w13,
+                prepared_w2,
+                context,
+            )
 
     def test_padding_routes_match_reference_forward_and_backward(self) -> None:
         """BF16/MXFP8 ignore mixed and fully padded routes in both passes."""
@@ -6142,6 +6319,118 @@ class DistMoeKernelTest(unittest.TestCase):
         torch.cuda.synchronize()
         context.close()
 
+    @_requires_helion(block_scaled=True)
+    def test_helion_situ_factors_use_the_parent_capture_stream(self) -> None:
+        """Check exact live-input replay and observe SiTU factor and gradient stream ownership."""
+        from dist_moe._helion import mxfp8_training
+
+        _init_single_rank_nccl()
+        context, first, second, w13, w2 = self._create_case(
+            num_tokens=16,
+            inference=False,
+            activation="situ_glu",
+            backend="helion",
+            block_scaled=dist_moe.BlockScaledConfig(),
+        )
+        x, ids, scores = (value.detach().clone() for value in first)
+        leaves = (x, scores, w13, w2)
+        for value in leaves:
+            value.requires_grad_()
+        dy = torch.ones_like(x)
+
+        def step() -> tuple[torch.Tensor, ...]:
+            """Return the registered output and four functional gradients."""
+            y = dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+            return y.detach(), *torch.autograd.grad(y, leaves, dy)
+
+        assert context._helion_factors is not None
+        tables = {id(table) for table in context._helion_factors}
+        observed: list[int] = []
+        record_stream = torch.Tensor.record_stream
+        gradient_streams: list[tuple[str, int]] = []
+        launch = mxfp8_training.launch
+
+        def record_gradient(kernel: Any, *args: Any) -> Any:
+            """Record each gradient contraction and its launch stream."""
+            if kernel in (
+                mxfp8_training.kernels.mxfp8_batched_wgrad,
+                mxfp8_training.kernels.mxfp8_batched_dgrad_rows,
+                mxfp8_training.kernels.mxfp8_batched_dgrad_peer_rows,
+            ):
+                gradient_streams.append(
+                    (kernel.fn.__name__, torch.cuda.current_stream().cuda_stream)
+                )
+            return launch(kernel, *args)
+
+        def record(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+            """Observe persistent-table uses without registering an invalid child on a regression."""
+            if id(tensor) in tables and torch.cuda.is_current_stream_capturing():
+                observed.append(stream.cuda_stream)
+            else:
+                record_stream(tensor, stream)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            expected = []
+            with mock.patch.object(context, "_helion_wgrad_stream", None):
+                for values in (first, second):
+                    _copy_inputs((x, ids, scores), values)
+                    expected.append(tuple(t.clone() for t in step()))
+            _copy_inputs((x, ids, scores), first)
+            graph = torch.cuda.CUDAGraph()
+            with (
+                mock.patch.object(torch.Tensor, "record_stream", record),
+                mock.patch.object(mxfp8_training, "launch", record_gradient),
+            ):
+                with torch.cuda.graph(graph, stream=stream):
+                    actual = step()
+            for index, values in ((0, first), (1, second), (0, first)):
+                _copy_inputs((x, ids, scores), values)
+                graph.replay()
+                torch.testing.assert_close(actual, expected[index], rtol=0, atol=0)
+        torch.cuda.current_stream().wait_stream(stream)
+        self.assertEqual(set(observed), {stream.cuda_stream})
+        assert context._helion_wgrad_stream is not None
+        side = context._helion_wgrad_stream.cuda_stream
+        self.assertNotEqual(side, stream.cuda_stream)
+        contractions = [
+            ("mxfp8_batched_wgrad", side),
+            ("mxfp8_batched_dgrad_rows", stream.cuda_stream),
+            ("mxfp8_batched_wgrad", side),
+            ("mxfp8_batched_dgrad_peer_rows", stream.cuda_stream),
+        ]
+        self.assertEqual(gradient_streams, contractions)
+
+        destinations = {"w13": torch.empty_like(w13), "w2": torch.empty_like(w2)}
+
+        def destination(
+            name: str, shape: torch.Size, dtype: torch.dtype, device: torch.device
+        ) -> tuple[torch.Tensor, bool]:
+            """Supply externally owned storage of the requested shape and dtype."""
+            out = destinations[name]
+            self.assertEqual((out.shape, out.dtype, out.device), (shape, dtype, device))
+            return out, False
+
+        gradient_streams.clear()
+        options = dist_moe.ExecutionOptions(wgrad_destination_fn=destination)
+        with mock.patch.object(mxfp8_training, "launch", record_gradient):
+            y = dist_moe.routed_experts(
+                x, ids, scores, w13, w2, context, options=options
+            )
+            dx, ds, dw13, dw2 = torch.autograd.grad(y, leaves, dy, allow_unused=True)
+        self.assertIsNone(dw13)
+        self.assertIsNone(dw2)
+        self.assertEqual(
+            gradient_streams,
+            [
+                (name, torch.cuda.current_stream().cuda_stream)
+                for name, _ in contractions
+            ],
+        )
+        actual = (y, dx, ds, destinations["w13"], destinations["w2"])
+        torch.testing.assert_close(actual, expected[0], rtol=0, atol=0)
+
     def test_mxfp8_training_effects_preserve_eager_bitwise(self) -> None:
         """Deterministic MXFP8 preserves effectful execution bitwise."""
         self._assert_mxfp8_training_effects_preserve_eager_bitwise(
@@ -7588,7 +7877,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
         intermediate_dim: int = 1024,
         num_experts: int = 4,
         options: dist_moe.ExecutionOptions | None = None,
-        prepared_weights: bool = False,
+        prepared_weights: bool | None = None,
         flattened_weights: bool = False,
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
         swiglu_alpha: float = 1.702,
@@ -7654,7 +7943,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
             block_scaled is not None
             and block_scaled.format is dist_moe.BlockScaledFormat.NVFP4
         )
-        prepared_weights = prepared_weights or (inference and block_scaled is not None)
+        if prepared_weights is None:
+            prepared_weights = inference and block_scaled is not None
 
         # Every token selects one expert on each rank, forcing dispatch gather
         # and combine scatter to cross the NVLink peer mapping in both directions.
@@ -7771,9 +8061,15 @@ class DistMoeTwoRankTest(unittest.TestCase):
             call_w2 = w2.view(-1, intermediate_dim) if flattened_weights else w2
             if prepared_weights:
                 assert block_scaled is not None
+                # G8 W13 uses Mega preparation even when Helion runs a staged context.
+                w13_policy = (
+                    dataclasses.replace(block_scaled, pipeline="mega")
+                    if fuse_swiglu
+                    else block_scaled
+                )
                 call_w13 = dist_moe.prepare_block_scaled_weight(
                     w13,
-                    block_scaled,
+                    w13_policy,
                     inference=inference,
                     fuse_swiglu=fuse_swiglu,
                     weight_block_size=weight_block_size,
@@ -8733,6 +9029,202 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     accumulate_execution=True,
                     parameter_grad_dtype=grad_dtype,
                 )
+
+    @_requires_helion(2, block_scaled=True)
+    @with_comms
+    def test_helion_mxfp8_inference_with_eight_local_experts(self) -> None:
+        """Check padded peer rows against the dense oracle when their counts span two words."""
+        from dist_moe._helion import blockscaled
+
+        with _observe_calls(blockscaled, "launch") as launches:
+            self._run_two_rank_numerics(
+                dist_moe.BlockScaledConfig(),
+                backend="helion",
+                inference=True,
+                num_experts=16,
+                num_tokens=128,
+                padding_rank=1,
+            )
+        kernels = [call.args[0].fn.__name__ for call in launches.call_args_list]
+        self.assertIn("layout_chunks", kernels)
+        self.assertIn("place_chunks_gradients", kernels)
+
+    @_requires_helion(2, block_scaled=True)
+    @with_comms
+    def test_helion_mxfp8_inference_exercises_peer_paths(self) -> None:
+        """Compare unfused and G8 Helion projections to a dense BF16 PyTorch reference.
+
+        Exercise row-major prepared weights, raw weights, and a G8 W13 prepared
+        with Mega and passed into the staged Helion context. Both ranks check
+        the installed projection against the dense reference within the public
+        MXFP8 tolerances, including padded rows. The short G8 cases
+        compare every checked input and scale word with the separate gather,
+        verify which gate-table projection runs, and exercise both source
+        ranks in the same expert. The clamped case sends one token to both
+        local experts and reaches slot 31 in each source's padding mask.
+        The short plain case keeps one peer fully padded. Wider G8 calls
+        check both gate modes after the separate gather.
+        """
+        from dist_moe._helion import blockscaled, mxfp8, weighted_return
+
+        checked = blockscaled._checked_direct_expert_rows
+
+        packed_return = weighted_return.weighted_return_pair
+        enabled = (
+            not pdl_impl._PDL_DISABLED
+            and weighted_return.triton.knobs.language.default_fp_fusion
+        )
+
+        def check_return(rows_MD, scores_TK, ids_TK):
+            """Compare both supported score dtypes against native on real expert rows."""
+            answer_TD = None
+            for weights_TK in (scores_TK, scores_TK.bfloat16()):
+                live_rows_MD = (
+                    rows_MD
+                    if weights_TK is scores_TK
+                    else rows_MD.masked_fill(
+                        (ids_TK.reshape(-1) < 0)[:, None], float("nan")
+                    )
+                )
+                result_TD = packed_return(live_rows_MD, weights_TK, ids_TK)
+                reference_TD, _ = scale_and_sum(
+                    live_rows_MD.view(weights_TK.size(0), 2, -1),
+                    weights_TK,
+                    ids_TK,
+                    return_copy=False,
+                    output_dtype=torch.bfloat16,
+                )
+                self.assertTrue(
+                    torch.equal(
+                        result_TD.view(torch.int16), reference_TD.view(torch.int16)
+                    )
+                )
+                if weights_TK is scores_TK:
+                    answer_TD = result_TD
+            return answer_TD
+
+        original_experts = mxfp8.experts
+
+        def check_experts(w13, w2, routes, dest0_SD, dest1_SD, gate, **kwargs):
+            """Compare the checked input slab with the original peer-gather launch."""
+            slab = routes.packed_input
+            if slab is not None:
+                e, rows = routes.route_codes.shape
+                d = dest0_SD.size(1)
+                words, scales = d // 4, d // 128
+                # The standalone gather only writes experts with an allocated atom.
+                expected = slab.clone()
+                mxfp8.launch(
+                    mxfp8.mx.gather_peer_atoms,
+                    expected,
+                    expected[: words + scales],
+                    routes.fwd_gather_ptrs,
+                    routes.atom_rows,
+                    e * rows,
+                    words,
+                    scales,
+                )
+                self.assertTrue(torch.equal(slab, expected))
+                if mixed_sources:
+                    slots = routes.inverse_owners.size(1)
+                    codes = routes.route_codes
+                    self.assertTrue(((codes >= 0) & (codes < slots)).any(1).all())
+                    self.assertTrue((codes >= slots).any(1).all())
+                    for source in range(2):
+                        if dist.get_rank() == 0:
+                            self.assertTrue((codes[0] == source * slots).any())
+                            self.assertTrue((codes[1] == source * slots + 1).any())
+                            self.assertTrue((codes[source] == source * slots + 2).any())
+                        else:
+                            self.assertTrue(
+                                (codes[1] == (source + 1) * slots - 1).any()
+                            )
+            return original_experts(w13, w2, routes, dest0_SD, dest1_SD, gate, **kwargs)
+
+        with (
+            mock.patch.object(mxfp8, "experts", side_effect=check_experts) as experts,
+            _observe_calls(mxfp8, "launch") as launches,
+            _observe_calls(checked, "run") as direct_launches,
+            mock.patch.object(
+                weighted_return, "weighted_return_pair", side_effect=check_return
+            ) as weighting,
+        ):
+            cases = (
+                ("situ_glu", True, False, 128, 1),
+                ("swiglu_clamped", False, False, 128, None),
+                ("swiglu_clamped", True, False, 128, None),
+                ("swiglu", True, True, 128, None),
+                ("swiglu_clamped", True, True, 128, 1),
+                ("situ_glu", True, True, 128, 1),
+                ("swiglu_clamped", True, True, 16, None),
+                ("swiglu", True, True, 8, 1),
+            )
+            for activation, prepared, g8, tokens, padded in cases:
+                launches.reset_mock()
+                mixed_sources = tokens == 16
+                self._run_two_rank_numerics(
+                    dist_moe.BlockScaledConfig(),
+                    backend="helion",
+                    num_tokens=tokens,
+                    hidden_dim=1536 if mixed_sources else 1024,
+                    inference=True,
+                    activation=activation,
+                    prepared_weights=prepared,
+                    fuse_swiglu=g8,
+                    padding_rank=padded,
+                    skewed_routing=mixed_sources,
+                )
+                routes = experts.call_args.args[2]
+                # At 128 tokens the public raw-weight path prepares G8 itself.
+                interleaved = g8 or (not prepared and tokens == 128)
+                self.assertEqual(
+                    experts.call_args.kwargs["interleaved_fc13"], interleaved
+                )
+                self.assertIsNone(routes.peer_copy)
+                self.assertEqual(routes.packed_input is not None, tokens <= 16)
+                kernels = [call.args[0] for call in launches.call_args_list]
+                self.assertEqual(
+                    sum(k is mxfp8.mx._mxfp8_batched_gate_table_rows for k in kernels),
+                    int(interleaved and activation != "situ_glu"),
+                )
+                if tokens == 128 and interleaved:
+                    self.assertEqual(
+                        sum(k is mxfp8.mx.gather_peer_atoms for k in kernels), 1
+                    )
+            self.assertEqual(experts.call_count, len(cases))
+            self.assertEqual(direct_launches.call_count, len(cases))
+            self.assertEqual(
+                weighting.call_count,
+                len(cases) if enabled else 0,
+            )
+
+    @_requires_helion(2, block_scaled=True)
+    @with_comms
+    def test_helion_mxfp8_training_exercises_peer_paths(self) -> None:
+        """Check peer outputs and functional gradients by relative L2 error and cosine similarity.
+
+        FP32 accumulation also uses elementwise tolerances and checks that
+        a second contribution doubles both expert-weight gradients.
+        """
+        for pipeline, activation, prepared in (
+            ("staged", "swiglu_clamped", False),
+            ("mega", "situ_glu", True),
+        ):
+            self._run_two_rank_numerics(
+                dist_moe.BlockScaledConfig(pipeline=pipeline),
+                backend="helion",
+                activation=activation,
+                prepared_weights=prepared,
+                padding_rank=1 if prepared else None,
+            )
+        self._run_two_rank_numerics(
+            dist_moe.BlockScaledConfig(pipeline="staged"),
+            backend="helion",
+            options=dist_moe.ExecutionOptions(inplace_wgrad_accum=True),
+            prepared_weights=True,
+            accumulate_execution=True,
+            parameter_grad_dtype=torch.float32,
+        )
 
     @with_comms
     def test_mxfp8_32x32_inference_exercises_peer_paths(self) -> None:
