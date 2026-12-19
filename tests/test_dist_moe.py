@@ -2021,6 +2021,36 @@ class DistMoeBufferTest(unittest.TestCase):
         for buffer in (first, second):
             self.assertEqual(buffer.allocation.data_ptr(), buffer.hdl.buffer_ptrs[0])
 
+    def test_aligned_peer_views_use_distinct_storage_bases(self) -> None:
+        """Both handles give Helion a flat-grid payload outside the registered base.
+
+        Raw peer pointers and typed aliases must agree exactly, including
+        a nonzero element offset. Only the owning allocation is registered.
+        """
+        device = _init_single_rank_nccl()
+        for emulate in (False, True):
+            with self.subTest(emulate=emulate):
+                buffer = SymmetricMemoryBuffer.create(
+                    (4, 128),
+                    torch.bfloat16,
+                    dist.group.WORLD,
+                    device,
+                    emulate_peer_buffers=emulate,
+                    separate_payload=True,
+                )
+                offset = buffers_impl._PAYLOAD_ALIGNMENT_BYTES
+                address = buffer.buffer_ptrs_tensor.item()
+                self.assertEqual(buffer.allocation.nbytes, offset + 1024)
+                self.assertEqual(address, buffer.allocation.data_ptr() + offset)
+                self.assertEqual(address % 256, 0)
+                self.assertEqual(address, buffer.local().data_ptr())
+                self.assertEqual(address, buffer.local((1024,), torch.uint8).data_ptr())
+                view = buffer.view(0, (1,), torch.int32, storage_offset=1)
+                self.assertEqual(view.data_ptr(), address + 4)
+                is_symmetric = buffers_impl.symm_mem.is_symm_mem_tensor
+                self.assertTrue(is_symmetric(buffer.allocation))
+                self.assertFalse(is_symmetric(buffer.local()))
+
     def test_multi_rank_fake_process_group_models_virtual_peers(self) -> None:
         """Fake symmetric memory aliases every virtual peer to the owned allocation."""
         dist.init_process_group(

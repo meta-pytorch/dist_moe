@@ -164,8 +164,8 @@ class Bf16Placement:
     ) -> None:
         """Contract private expert rows directly into peer destinations in original slot order."""
         shape = (self.owners_RS.size(1), weight_EDK.size(1))
-        dest0_SD = destination.hdl.get_buffer(0, shape, torch.bfloat16)
-        dest1_SD = destination.hdl.get_buffer(1, shape, torch.bfloat16)
+        dest0_SD = destination.view(0, shape, torch.bfloat16)
+        dest1_SD = destination.view(1, shape, torch.bfloat16)
         _launch(
             _placed,
             rows_MK,

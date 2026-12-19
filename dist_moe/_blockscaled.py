@@ -464,8 +464,7 @@ def _local_blockscaled_dispatch_view(
     Returns:
         Rank-local byte view.
     """
-    return symm_mem_buf.hdl.get_buffer(
-        symm_mem_buf.hdl.rank,
+    return symm_mem_buf.local(
         (x.shape[0], _blockscaled_dispatch_stride_bytes(x, cfg)),
         torch.uint8,
     )
@@ -520,24 +519,6 @@ def _stage_blockscaled_dispatch(
     return row_bytes
 
 
-def _local_symm_mem_buffer_view(
-    symm_mem_buf: SymmetricMemoryBuffer,
-    shape: tuple[int, ...],
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Return a typed rank-local symmetric-memory view.
-
-    Args:
-        symm_mem_buf: Symmetric-memory handle.
-        shape: Requested tensor shape.
-        dtype: Requested tensor dtype.
-
-    Returns:
-        Rank-local tensor view.
-    """
-    return symm_mem_buf.hdl.get_buffer(symm_mem_buf.hdl.rank, shape, dtype)
-
-
 def _stage_async_inference_dispatch(
     x: torch.Tensor,
     symm_mem_buf: SymmetricMemoryBuffer,
@@ -555,7 +536,7 @@ def _stage_async_inference_dispatch(
     """
     if cfg is not None:
         return _stage_blockscaled_dispatch(x, symm_mem_buf, cfg)
-    _local_symm_mem_buffer_view(symm_mem_buf, tuple(x.shape), x.dtype).copy_(x)
+    symm_mem_buf.local(x.shape, x.dtype).copy_(x)
     return None
 
 
@@ -1626,8 +1607,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     blockscaled_cfg if blockscaled_dispatch else None,
                 )
             else:
-                dispatch_buffer_local = dispatch_buffer.hdl.get_buffer(
-                    local_rank,
+                dispatch_buffer_local = dispatch_buffer.local(
                     (num_tokens, x_TD.shape[1]),
                     x_TD.dtype,
                 )
@@ -2239,8 +2219,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 (num_tokens, hidden_dim),
                 model_config.dtype,
             )
-            dispatch_buffer_local = dispatch_buffer.hdl.get_buffer(
-                dispatch_buffer.hdl.rank,
+            dispatch_buffer_local = dispatch_buffer.local(
                 (num_tokens, hidden_dim),
                 model_config.dtype,
             )
@@ -2387,11 +2366,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 topk_scores_TK,
                 postprocess_output_dtype=expert_postprocess_output_dtype,
                 context=postprocess_context,
-                publish_view=lambda shape, dtype: _local_symm_mem_buffer_view(
-                    combine_buffer,
-                    shape,
-                    dtype,
-                ),
+                publish_view=combine_buffer.local,
                 x_buffer=activation_buffer.buffer,
                 x_buffer_offset=forward_plan.h3_offset,
                 x_buffer_condition=conditional_recompute,
@@ -2399,8 +2374,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
             del grad_output_TD, h3_saved
 
             if not grad_h3_is_published:
-                _local_symm_mem_buffer_view(
-                    combine_buffer,
+                combine_buffer.local(
                     tuple(grad_h3.shape),
                     grad_h3.dtype,
                 ).copy_(grad_h3)

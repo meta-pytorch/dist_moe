@@ -12,6 +12,7 @@ import dataclasses
 import logging
 import math
 from collections.abc import Sequence
+from functools import partial
 from typing import Any
 
 import torch
@@ -29,6 +30,9 @@ _SIGNAL_PAD_SIZE_BYTES = (
     * _SIGNAL_WORD_SIZE_BYTES
 )
 _MULTIMEM_BARRIER_NUM_CHANNELS = 32
+
+# A peer window must retain the alignment of a CUDA device allocation.
+_PAYLOAD_ALIGNMENT_BYTES = 256
 
 # Keep expert IDs cache-line aligned after the fixed collective-shape header.
 _ROUTING_HEADER_SIZE_BYTES = 128
@@ -225,40 +229,6 @@ class _FakeSymmetricMemory:
         self._validate_rank(src_rank)
 
 
-def _allocate_symmetric_payload(
-    num_bytes: int,
-    group: dist.ProcessGroup,
-    device: torch.device,
-    *,
-    emulate_peer_buffers: bool,
-) -> tuple[torch.Tensor, Any]:
-    """Allocate and rendezvous a symmetric-memory payload.
-
-    Args:
-        num_bytes: Symmetric payload size in bytes.
-        group: Expert-parallel process group.
-        device: CUDA allocation device.
-        emulate_peer_buffers: Whether to alias every virtual peer to one local
-            allocation instead of rendezvousing native symmetric memory.
-
-    Returns:
-        The local uint8 allocation and its native or fake symmetric-memory
-        handle. The caller keeps both for as long as it uses the payload.
-    """
-    allocation = symm_mem.empty(
-        num_bytes,
-        dtype=torch.uint8,
-        device=device,
-    )
-    if emulate_peer_buffers:
-        return allocation, _FakeSymmetricMemory(
-            allocation,
-            rank=dist.get_rank(group),
-            world_size=dist.get_world_size(group),
-        )
-    return allocation, symm_mem.rendezvous(allocation, group=group)
-
-
 @dataclasses.dataclass(frozen=True)
 class _MultimemBarrierWorkspace:
     """Immutable state for the self-resetting NVLS barrier.
@@ -415,7 +385,8 @@ class SymmetricMemoryBuffer:
     overlapping Dist-MoE invocations.
     """
 
-    # Kernel launchers access this field directly using the handle's native name.
+    # Use hdl for rank metadata and signals. Only view(), local() and
+    # buffer_ptrs_tensor address the logical payload after any prefix.
     hdl: Any
     # Declared after ``hdl``: fields are released in declaration order, so the
     # peer mappings go before the payload can return to its allocator.
@@ -425,6 +396,7 @@ class SymmetricMemoryBuffer:
     shape: tuple[int, ...]
     dtype: torch.dtype
     group: dist.ProcessGroup
+    _handle_offset_bytes: int
 
     @classmethod
     def create(
@@ -434,6 +406,7 @@ class SymmetricMemoryBuffer:
         group: dist.ProcessGroup,
         device: torch.device,
         emulate_peer_buffers: bool | None = None,
+        separate_payload: bool = False,
     ) -> SymmetricMemoryBuffer:
         """Create a symmetric-memory buffer.
 
@@ -444,24 +417,42 @@ class SymmetricMemoryBuffer:
             device: CUDA allocation device.
             emulate_peer_buffers: Whether virtual peer views should alias one
                 local allocation. ``None`` detects PyTorch's built-in FakePG.
+            separate_payload: Give views a distinct base from the allocation.
 
         Returns:
             Allocated and rendezvoused symmetric-memory buffer.
         """
         if emulate_peer_buffers is None:
             emulate_peer_buffers = is_fake_process_group(group)
+        # Helion selects a persistent grid for tensors at the registered
+        # base. Projections use explicit peer barriers and need a flat grid.
+        prefix = _PAYLOAD_ALIGNMENT_BYTES if separate_payload else 0
         num_bytes = math.prod(shape) * dtype.itemsize
-        allocation, handle = _allocate_symmetric_payload(
-            num_bytes,
-            group,
-            device,
-            emulate_peer_buffers=emulate_peer_buffers,
+        allocation = symm_mem.empty(
+            prefix + num_bytes, dtype=torch.uint8, device=device
         )
+        if emulate_peer_buffers:
+            # Build the virtual handle on the payload itself. Construct the
+            # storage window once so make_fx only traces ordinary views.
+            payload = allocation
+            if prefix:
+                storage = allocation.untyped_storage()[prefix:]
+                payload = allocation.new_empty(0).set_(storage, 0, (num_bytes,))
+            handle = _FakeSymmetricMemory(
+                payload,
+                rank=dist.get_rank(group),
+                world_size=dist.get_world_size(group),
+            )
+            offset = 0
+        else:
+            handle = symm_mem.rendezvous(allocation, group=group)
+            offset = prefix
         return cls(
             allocation=allocation,
+            _handle_offset_bytes=offset,
             hdl=handle,
             buffer_ptrs_tensor=torch.tensor(
-                handle.buffer_ptrs,
+                [ptr + offset for ptr in handle.buffer_ptrs],
                 dtype=torch.int64,
                 device=device,
             ),
@@ -475,16 +466,50 @@ class SymmetricMemoryBuffer:
             group=group,
         )
 
-    def local(self) -> torch.Tensor:
-        """Return the local rank's typed payload view.
+    def view(
+        self,
+        rank: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        storage_offset: int = 0,
+    ) -> torch.Tensor:
+        """Return a typed peer view into the logical payload.
+
+        Args:
+            rank: Peer rank in this group.
+            shape: Requested tensor shape.
+            dtype: Element type of the view.
+            storage_offset: Offset from the payload in elements of ``dtype``.
 
         Returns:
-            Tensor view with this buffer's logical shape and dtype.
+            Tensor aliasing the requested peer window.
         """
         return self.hdl.get_buffer(
+            rank,
+            shape,
+            dtype,
+            storage_offset=storage_offset + self._handle_offset_bytes // dtype.itemsize,
+        )
+
+    def local(
+        self,
+        shape: tuple[int, ...] | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Return a local view of the payload.
+
+        Args:
+            shape: Override the logical shape.
+            dtype: Override the logical element type.
+
+        Returns:
+            Rank-local tensor backed by this buffer.
+        """
+        return self.view(
             self.hdl.rank,
-            self.shape,
-            self.dtype,
+            self.shape if shape is None else shape,
+            self.dtype if dtype is None else dtype,
         )
 
 
@@ -582,6 +607,7 @@ class _CommunicationBuffers:
         group: dist.ProcessGroup,
         device: torch.device,
         emulate_peer_buffers: bool | None = None,
+        separate_payload: bool = False,
     ) -> _CommunicationBuffers:
         """Create all communication buffers required by distributed MoE.
 
@@ -596,38 +622,32 @@ class _CommunicationBuffers:
                 buffers. This validates shapes and memory without simulating
                 distributed communication or numerics. ``None`` detects
                 PyTorch's built-in FakePG.
+            separate_payload: Give views a distinct base from the allocation.
 
         Returns:
             Routing, dispatch, and combine symmetric-memory buffers.
         """
         if emulate_peer_buffers is None:
             emulate_peer_buffers = is_fake_process_group(group)
-        routing = SymmetricMemoryBuffer.create(
+        create = partial(
+            SymmetricMemoryBuffer.create,
+            group=group,
+            device=device,
+            emulate_peer_buffers=emulate_peer_buffers,
+            separate_payload=separate_payload,
+        )
+        routing = create(
             (_ROUTING_HEADER_INT16_ELEMENTS + max_num_local_input_tokens * top_k,),
             torch.int16,
-            group,
-            device,
-            emulate_peer_buffers=emulate_peer_buffers,
         )
         # Every invocation publishes its actual T before the EP barrier. Zero
         # is an invalid-call sentinel if a future path omits publication.
         _routing_token_count_view(routing, routing.hdl.rank).zero_()
+        shape = (max_num_local_input_tokens, top_k, hidden_dim)
         return cls._from_buffers(
             routing=routing,
-            dispatch=SymmetricMemoryBuffer.create(
-                (max_num_local_input_tokens, top_k, hidden_dim),
-                torch.bfloat16,
-                group,
-                device,
-                emulate_peer_buffers=emulate_peer_buffers,
-            ),
-            combine=SymmetricMemoryBuffer.create(
-                (max_num_local_input_tokens, top_k, hidden_dim),
-                torch.bfloat16,
-                group,
-                device,
-                emulate_peer_buffers=emulate_peer_buffers,
-            ),
+            dispatch=create(shape, torch.bfloat16),
+            combine=create(shape, torch.bfloat16),
         )
 
 
@@ -644,7 +664,7 @@ def _routing_token_count_view(
     Returns:
         Stable device int32 tensor with shape ``[1]``.
     """
-    return routing.hdl.get_buffer(rank, (1,), torch.int32)
+    return routing.view(rank, (1,), torch.int32)
 
 
 def _routing_ids_view(
@@ -662,7 +682,7 @@ def _routing_ids_view(
     Returns:
         Stable device int16 tensor backed by the routing allocation.
     """
-    return routing.hdl.get_buffer(
+    return routing.view(
         rank,
         shape,
         torch.int16,
