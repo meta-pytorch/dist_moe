@@ -646,12 +646,10 @@ class DistMoeConfigTest(unittest.TestCase):
                     forward_offsets_E1=offsets_E1,
                 )
                 self.assertEqual(experts._rows(256).size(0), padded_rows)
-                self.assertEqual(
-                    experts.supports_weight_gradient(grad_w2_EDF, False), accepted
-                )
-                self.assertEqual(
-                    experts.supports_weight_gradient(singleton_EDF, False), accepted
-                )
+                for weight_EDF in (grad_w2_EDF, singleton_EDF):
+                    self.assertEqual(
+                        experts.supports_weight_gradient(weight_EDF, False), accepted
+                    )
                 self.assertFalse(
                     experts.supports_weight_gradient(strided_singleton_EDF, False)
                 )
@@ -7318,6 +7316,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
         self,
         block_scaled: dist_moe.BlockScaledConfig | None,
         *,
+        backend: Literal["native", "helion"] = "native",
+        num_tokens: int = 128,
+        hidden_dim: int = 1024,
+        intermediate_dim: int = 1024,
+        num_experts: int = 4,
         options: dist_moe.ExecutionOptions | None = None,
         prepared_weights: bool = False,
         flattened_weights: bool = False,
@@ -7343,6 +7346,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
         """Run one precision through real peer dispatch and combine paths.
 
         Args:
+            backend: Expert kernel implementation selected for the call.
+            num_tokens: Physical token rows on each rank.
+            hidden_dim: Number of input and output features per token.
+            intermediate_dim: Number of expert features after the gate.
+            num_experts: Global expert count for both ranks.
             block_scaled: Low-precision policy, or ``None`` for BF16 with VMM.
             options: Optional per-invocation execution controls.
             prepared_weights: Whether to provide caller-owned quantized weights.
@@ -7374,14 +7382,13 @@ class DistMoeTwoRankTest(unittest.TestCase):
         rank = dist.get_rank()
         device = torch.device("cuda", rank)
         torch.cuda.set_device(device)
-        num_tokens, hidden_dim, intermediate_dim = 128, 1024, 1024
-        num_experts, top_k = 4, 2
+        top_k = 2
         num_local_experts = num_experts // self.world_size
         inference = inference or (
             block_scaled is not None
             and block_scaled.format is dist_moe.BlockScaledFormat.NVFP4
         )
-        prepared_weights = prepared_weights or inference
+        prepared_weights = prepared_weights or (inference and block_scaled is not None)
 
         # Every token selects one expert on each rank, forcing dispatch gather
         # and combine scatter to cross the NVLink peer mapping in both directions.
@@ -7393,14 +7400,16 @@ class DistMoeTwoRankTest(unittest.TestCase):
         ).to(torch.int64)
         if skewed_routing:
             # Half the tokens route both copies to rank zero's experts {0, 1};
-            # the rest alternate (0, 2) and (1, 3). Rank zero receives 384
-            # rows (1.5x balanced), 192 per expert.
+            # the rest use one expert per rank. The source ranks order the
+            # two local choices differently on odd tokens.
             local_token = torch.arange(num_tokens, device=device)
             first_expert = torch.where(
-                local_token < num_tokens // 2, 0, local_token % 2
+                local_token < num_tokens // 2, (local_token % 2) * rank, local_token % 2
             )
             second_expert = torch.where(
-                local_token < num_tokens // 2, 1, first_expert + num_local_experts
+                local_token < num_tokens // 2,
+                1 - first_expert,
+                first_expert + num_local_experts,
             )
             ids = torch.stack((first_expert, second_expert), dim=1).to(torch.int64)
         if rank == padding_rank:
@@ -7466,35 +7475,26 @@ class DistMoeTwoRankTest(unittest.TestCase):
             w13 = w13.detach()
             w2 = w2.detach()
 
-        common_config = {
-            "max_num_local_input_tokens": (
-                num_tokens if max_num_tokens is None else max_num_tokens
-            ),
-            "hidden_dim": hidden_dim,
-            "intermediate_dim": intermediate_dim,
-            "top_k": top_k,
-            "num_experts": num_experts,
-            "max_moe_layers_per_activation_slot": 1,
-            "activation": activation,
-            "swiglu_alpha": swiglu_alpha,
-            "swiglu_limit": swiglu_limit,
-            "situ_glu_gate_beta": situ_glu_gate_beta,
-            "situ_glu_up_beta": situ_glu_up_beta,
-            "wgrad_dtype": None if accumulate_execution else wgrad_dtype,
-        }
-        if block_scaled is None:
-            config = dist_moe.Config(
-                **common_config,
-                device_scratch_capacity_factor=device_scratch_capacity_factor,
-                activation_slot_bytes=None,
-            )
-        else:
-            config = dist_moe.Config(
-                **common_config,
-                device_scratch_capacity_factor=device_scratch_capacity_factor,
-                block_scaled=block_scaled,
-                inference=inference,
-            )
+        config = dist_moe.Config(
+            backend=backend,
+            max_num_local_input_tokens=num_tokens
+            if max_num_tokens is None
+            else max_num_tokens,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            num_experts=num_experts,
+            max_moe_layers_per_activation_slot=1,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
+            wgrad_dtype=None if accumulate_execution else wgrad_dtype,
+            device_scratch_capacity_factor=device_scratch_capacity_factor,
+            block_scaled=block_scaled,
+            inference=inference,
+        )
         context = dist_moe.create_context(
             group=dist.group.WORLD,
             config=config,
@@ -7530,7 +7530,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
             if rank == padding_rank:
                 self.assertEqual(torch.count_nonzero(actual).item(), 0)
-            if skewed_routing:
+            if skewed_routing and not inference:
                 assert context.memory_plan is not None
                 capacity = context.memory_plan.total_scratch_capacity_rows
                 m_multiple_of = 0 if block_scaled is None else 128
@@ -7613,6 +7613,17 @@ class DistMoeTwoRankTest(unittest.TestCase):
             )
 
             if inference:
+                if backend == "helion" and block_scaled is None:
+                    reservation = context.memory_plan.inference_operand_bytes
+                    if reservation is not None:
+                        arena = context.activation_buffer
+                        self.assertEqual(
+                            arena.check_overflow().scratch_max_used, reservation
+                        )
+                        context.reset()
+                        self.assertEqual(
+                            arena.check_overflow().scratch_max_used, reservation
+                        )
                 return
 
             hook_counts = {"w13": 0, "w2": 0}
@@ -7763,6 +7774,388 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     )
         finally:
             context.close()
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_bf16_inference_exercises_peer_paths(self) -> None:
+        """Check Helion's BF16 peer route against the eager reference on two ranks.
+
+        Compare peer-copy, sorted fan-out and wider expert counts to the dense
+        oracle within BF16 tolerance. Check each short W2 destination and
+        its owning expert row against the IDs supplied by both ranks.
+        """
+        from dist_moe._helion import bf16, bf16_routing
+
+        run = partial(
+            self._run_two_rank_numerics, None, backend="helion", inference=True
+        )
+        router = bf16._checked_direct_expert_rows
+        with (
+            _observe_calls(router, "run") as direct,
+            _observe_calls(bf16, "launch") as launches,
+            _observe_calls(bf16, "expert_rows") as experts,
+        ):
+            run(activation="situ_glu", padding_rank=1)
+            experts.assert_called_once()
+            direct.assert_called_once()
+            peer_words = direct.call_args.kwargs["peer_words"]
+            context, x = experts.call_args.args[:2]
+            self.assertEqual(peer_words.nbytes, x.nbytes)
+            self.assertEqual(
+                peer_words.data_ptr(), context._helion_activation_address_1.item()
+            )
+            projections = _kernel_calls(launches, "_project_mma_decode")
+            self.assertEqual(len(projections), 2)
+            self.assertEqual(
+                projections[0].args[1].data_ptr(), projections[1].args[1].data_ptr()
+            )
+
+            # Two experts on the same rank receive the same token in this input.
+            # Its sorted rows feed W13 directly and reuse the gather buffer for W2.
+            direct.reset_mock()
+            launches.reset_mock()
+            run(
+                num_tokens=8,
+                skewed_routing=True,
+                device_scratch_capacity_factor=2.0,
+            )
+            direct.assert_called_once()
+            copy = direct.call_args.kwargs
+            self.assertEqual(copy["COPY_SLOTS"], 2)
+            self.assertIsNone(copy["peer_words"])
+            # The remaining peer_rows call scatters W2's result.
+            self.assertEqual(
+                [c.args[-1] for c in _kernel_calls(launches, "peer_rows")], [True]
+            )
+            w13 = _kernel_calls(launches, "_project_mma_decode")[0]
+            self.assertEqual(copy["sorted_words"].data_ptr(), w13.args[1].data_ptr())
+
+            direct.reset_mock()
+            launches.reset_mock()
+            experts.reset_mock()
+            with (
+                mock.patch.object(
+                    bf16_routing._placed.settings, "index_dtype", torch.int32
+                ),
+                _observe_calls(bf16_routing, "_launch") as placed,
+                _observe_calls(bf16, "swiglu_fwd") as split,
+            ):
+                run(
+                    activation="situ_glu",
+                    num_tokens=16,
+                    num_experts=8,
+                    hidden_dim=256,
+                    intermediate_dim=256,
+                    skewed_routing=True,
+                    device_scratch_capacity_factor=2.0,
+                )
+            direct.assert_called_once()
+            experts.assert_called_once()
+            split.assert_not_called()
+            placed.assert_called_once()
+            kernel, gated_RF, _, _, route_codes_EM, owners_RS, *_ = (
+                placed.call_args.args
+            )
+            self.assertEqual(kernel.fn.__name__, "_project_placed")
+            self.assertEqual(gated_RF.size(0), route_codes_EM.size(1))
+            w13 = _kernel_calls(launches, "_project_gated_mma")
+            self.assertEqual(len(w13), 1)
+            w13_input_RD = w13[0].args[1]
+            self.assertEqual((w13_input_RD.size(0), gated_RF.size(0)), (256, 256))
+            self.assertEqual(
+                direct.call_args.kwargs["sorted_words"].data_ptr(),
+                w13_input_RD.data_ptr(),
+            )
+            self.assertFalse(_kernel_calls(launches, "peer_rows"))
+            ids_TK = experts.call_args.args[2]
+            source_ids_TK = [torch.empty_like(ids_TK) for _ in range(self.world_size)]
+            dist.all_gather(source_ids_TK, ids_TK)
+            expert_ids_S = torch.cat(source_ids_TK).flatten()
+            expected_codes_EM = torch.full_like(route_codes_EM, -1)
+            expected_owners_RS = torch.full_like(owners_RS, -1)
+            first_expert = dist.get_rank() * route_codes_EM.size(0)
+            for index, codes_M in enumerate(expected_codes_EM):
+                slot_indices_L = torch.where(expert_ids_S == first_expert + index)[0]
+                codes_M[: slot_indices_L.numel()] = slot_indices_L
+                rows_L = torch.arange(
+                    slot_indices_L.numel(),
+                    device=owners_RS.device,
+                    dtype=owners_RS.dtype,
+                )
+                expected_owners_RS.view(-1)[slot_indices_L] = (
+                    index * codes_M.numel() + rows_L
+                )
+            self.assertTrue(torch.equal(route_codes_EM, expected_codes_EM))
+            self.assertTrue(torch.equal(owners_RS, expected_owners_RS))
+
+            # Eight local experts need more than 63 bits in the packed prefix.
+            direct.reset_mock()
+            launches.reset_mock()
+            with _observe_calls(bf16, "dist_dispatch_routing") as fallback:
+                run(num_experts=16)
+            fallback.assert_called_once()
+            direct.assert_not_called()
+            self.assertIn(
+                "expert_offsets",
+                [call.args[0].fn.__name__ for call in launches.call_args_list],
+            )
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_bf16_short_w2_with_64_bit_indices(self) -> None:
+        """A 64-bit row index takes the split W2 scatter and matches dense inference."""
+        from dist_moe._helion import bf16, bf16_routing
+
+        with (
+            mock.patch.object(
+                bf16_routing._placed.settings, "index_dtype", torch.int64
+            ),
+            _observe_calls(bf16_routing, "_launch") as placed,
+            _observe_calls(bf16, "launch") as launches,
+        ):
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                inference=True,
+                num_tokens=7,
+                num_experts=8,
+                hidden_dim=256,
+                intermediate_dim=256,
+            )
+        placed.assert_not_called()
+        scatters = _kernel_calls(launches, "peer_rows")
+        self.assertEqual(len(scatters), 1)
+        self.assertIs(scatters[0].args[-1], True)
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_inference_gathers_inside_long_w13(self) -> None:
+        """Check a partial W13 tile with one fully padded peer.
+
+        Expert zero receives 4,097 rows. Compare the output to the oracle
+        within BF16 forward tolerances and check that inference reuses the
+        first expert offset without saving activations.
+        """
+        from dist_moe._helion import bf16
+
+        with _observe_calls(bf16, "launch") as launches:
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                num_tokens=8193,
+                inference=True,
+                activation="swiglu_clamped",
+                padding_rank=1,
+            )
+            joined = _kernel_calls(launches, "_gather_project_gated")
+            self.assertEqual(len(joined), 1)
+            args = joined[0].args
+            self.assertTrue(args[6].is_set_to(args[4][:1]))
+            self.assertIs(args[9], False)
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_bf16_training_exercises_peer_paths(self) -> None:
+        """Compare two-rank outputs and four gradients against the BF16 reference.
+
+        An inactive peer exercises masked gathers and repeated context use.
+        The second configuration checks FP32 parameter accumulation and identity.
+        """
+        from dist_moe._helion import bf16_training
+        from dist_moe.kernels import grouped_gemm
+
+        with (
+            _observe_calls(bf16_training, "_launch") as launched,
+            _observe_calls(bf16_training, "grouped_bf16_gemm") as projected,
+        ):
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                activation="situ_glu",
+                padding_rank=1,
+                wgrad_dtype=torch.bfloat16,
+                repeat_execution=True,
+            )
+            self.assertTrue(projected.called)
+            self.assertTrue(
+                all("out" in call.kwargs for call in projected.call_args_list)
+            )
+            kernels = {call.args[0].fn.__name__ for call in launched.call_args_list}
+            self.assertTrue(
+                {
+                    "checked_peer_pack_routes",
+                    "_gather_save_words",
+                    "_gather_words",
+                    "_scatter_words",
+                    "_weight_gradient_rows_arena",
+                    "_publish_gate_gradients",
+                }
+                <= kernels
+            )
+        with _observe_calls(grouped_gemm, "grouped_gemm_wgrad") as wgrad:
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                activation="swiglu_clamped",
+                options=dist_moe.ExecutionOptions(inplace_wgrad_accum=True),
+                accumulate_execution=True,
+                parameter_grad_dtype=torch.float32,
+            )
+            self.assertTrue(
+                any(call.kwargs["output_accum"] for call in wgrad.call_args_list)
+            )
+
+    @_requires_helion(2)
+    @partial(with_comms, conditional_capture=True)
+    def test_helion_long_training_graph_switches_recompute(self) -> None:
+        """Replay the long BF16 companion kernels with both activation-slot decisions.
+
+        The same graph first reads saved rows, then recomputes with all traffic
+        on one rank, then reads saved rows again. Every output and gradient
+        must match eager native execution bit for bit on each rank.
+        """
+        from dist_moe import _activation_buffer
+        from dist_moe._helion import bf16_training
+
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_tokens, hidden_dim, intermediate_dim = 4096, 256, 256
+        experts, top_k = 8, 2
+        torch.manual_seed(435 + rank)
+        bf16_values = partial(torch.randn, device=device, dtype=torch.bfloat16)
+        x_TD = bf16_values(num_tokens, hidden_dim).requires_grad_()
+        scores_TK = torch.rand(num_tokens, top_k, device=device).requires_grad_()
+        w13_EFD = (
+            bf16_values(experts // 2, 2 * intermediate_dim, hidden_dim)
+            .mul_(hidden_dim**-0.5)
+            .requires_grad_()
+        )
+        w2_EDF = (
+            bf16_values(experts // 2, hidden_dim, intermediate_dim)
+            .mul_(intermediate_dim**-0.5)
+            .requires_grad_()
+        )
+        grad_TD = torch.randn_like(x_TD)
+        balanced_TK = (
+            (rank * num_tokens + torch.arange(num_tokens, device=device)[:, None])
+            * top_k
+            + torch.arange(top_k, device=device)
+        ) % experts
+        concentrated_TK = torch.arange(top_k, device=device).expand(num_tokens, top_k)
+        ids_TK = balanced_TK.clone()
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            num_experts=experts,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=2.0,
+            activation_slot_capacity_factor=1.0,
+            wgrad_dtype=torch.bfloat16,
+        )
+        native = dist_moe.create_context(
+            group=dist.group.WORLD, device=device, config=config
+        )
+        helion = dist_moe.create_context(
+            group=dist.group.WORLD,
+            device=device,
+            config=dataclasses.replace(config, backend="helion"),
+        )
+
+        def step(ctx):
+            """Return the public forward and all four functional gradients."""
+            y_TD = dist_moe.routed_experts(
+                x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, ctx
+            )
+            return (
+                y_TD.detach(),
+                *torch.autograd.grad(y_TD, (x_TD, scores_TK, w13_EFD, w2_EDF), grad_TD),
+            )
+
+        need_recompute_1 = torch.empty(1, dtype=torch.bool, device=device)
+        planner = _activation_buffer.get_forward_plan
+        launch = bf16_training._launch
+        kernels = []
+        renewal = []
+
+        def note_plan(*args, **kw):
+            """Sample the actual device decision on every graph replay."""
+            plan = planner(*args, **kw)
+            need_recompute_1.copy_(plan.need_recompute)
+            return plan
+
+        def note_launch(kernel, *args):
+            """Observe the real companion and the gradient gate's H2 destination."""
+            kernels.append(kernel.fn.__name__)
+            if kernel.fn.__name__ == "_publish_gate_gradients":
+                renewal.append(args[4] is not None)
+            return launch(kernel, *args)
+
+        try:
+            step(native)
+            step(helion)
+            graph = torch.cuda.CUDAGraph()
+            with (
+                mock.patch.object(_activation_buffer, "get_forward_plan", note_plan),
+                mock.patch.object(bf16_training, "_launch", note_launch),
+                torch.cuda.graph(graph),
+            ):
+                captured = step(helion)
+            self.assertIn("_gather_project_gated_arena", kernels)
+            self.assertIn("_gather_project", kernels)
+            self.assertEqual(renewal, [True])
+            self.assertEqual(kernels.count("_weight_gradient_rows_arena"), 2)
+            self.assertLess(
+                kernels.index("_publish_gate_gradients"),
+                kernels.index("_weight_gradient_rows_arena"),
+            )
+
+            for route_TK, recompute in (
+                (balanced_TK, False),
+                (concentrated_TK, True),
+                (balanced_TK, False),
+            ):
+                ids_TK.copy_(route_TK)
+                expected = step(native)
+                eager = step(helion)
+                graph.replay()
+                self.assertEqual(need_recompute_1.item(), recompute)
+                torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+                torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+                self.assertEqual(helion.activation_buffer.moe_layer_id.tolist(), [0])
+            del captured, graph
+        finally:
+            helion.close()
+            native.close()
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_training_places_long_routes_after_saved_tensor_copy(self) -> None:
+        """Compare the staged, owner-checked projections to a two-rank BF16 reference.
+
+        Cloning saved tensors ensures backward reconstructs each owner from the
+        registered pointer arrays. Forward and all four gradients use the same
+        thresholds as native BF16, including a peer with only padded routes.
+        """
+        from dist_moe._helion import bf16_routing
+
+        with (
+            torch.autograd.graph.saved_tensors_hooks(
+                lambda tensor: tensor.detach().clone(), lambda tensor: tensor
+            ),
+            _observe_calls(bf16_routing, "_launch") as launched,
+        ):
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                num_tokens=288,
+                wgrad_dtype=torch.bfloat16,
+                padding_rank=1,
+            )
+            names = [call.args[0].fn.__name__ for call in launched.call_args_list]
+            self.assertEqual(names.count("compact"), 1)
+            self.assertEqual(names.count("_project_placed"), 2)
 
     @with_comms
     def test_forward_and_backward_exercise_peer_paths(self) -> None:
