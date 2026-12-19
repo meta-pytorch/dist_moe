@@ -32,6 +32,7 @@ from .._routing_metadata import (
     _max_received_rows,
     _routing_ptrs_capacity,
 )
+from ..formats import BlockScaledFormat
 from ..kernels._tensor_views import _read_only_kernel_input, _views_overlap
 from ..kernels.triton.checked_expert_routing import _checked_direct_expert_rows
 from ..kernels.triton.conditional_copy import _validate_routing_publication
@@ -97,14 +98,37 @@ def _max_padded_rows(world: int, tokens: int, topk: int, experts: int) -> int:
     return min(atoms, experts * triton.cdiv(world * tokens, 128)) * 128
 
 
-def _short_mxfp8_slab_fits(slots: int, experts: int, dim: int, capacity: int) -> bool:
-    """Check the identity-mask width and space for every potentially occupied expert."""
-    return (
-        0 < slots <= 32
-        and dim > 0
-        and dim % 128 == 0
-        and capacity >= min(experts, 2 * slots) * 128
+def _packed_input_layout(
+    input_format: BlockScaledFormat | None,
+    slots: int,
+    experts: int,
+    rows: int,
+    capacity: int,
+    output_stride: int,
+    wire_stride: int,
+) -> tuple[int, int] | None:
+    """Return the payload and total int32 words per row for a checked packed gather."""
+    hidden = output_stride // 2
+    if output_stride <= 0 or output_stride % 256 or wire_stride % 16:
+        return None
+    # Every possible short expert slab fits before its copy CTAs start.
+    short = (
+        rows == 128 and 0 < slots <= 32 and capacity >= min(experts, 2 * slots) * 128
     )
+    if input_format == BlockScaledFormat.MXFP8_E4M3 and short:
+        payload = hidden // 4
+        fields = payload + hidden // 128
+    elif (
+        input_format == BlockScaledFormat.NVFP4
+        and hidden % 256 == 0
+        and (short or (rows == 256 and 0 < slots <= 256))
+    ):
+        # Wider routes reuse the router's checked packed expert counts.
+        payload = hidden // 8
+        fields = payload + hidden // 64 + 1
+    else:
+        return None
+    return (payload, fields) if wire_stride >= 4 * fields else None
 
 
 def may_use_checked_mxfp8_gate(
@@ -134,7 +158,7 @@ def route(
     *,
     gradients: bool = False,
     direct_expert_inputs: bool = False,
-    input_dim: int = 0,
+    input_format: BlockScaledFormat | None = None,
 ) -> BlockRoutes:
     """Route published IDs in source-rank/token order and check the receive capacity.
 
@@ -192,16 +216,16 @@ def route(
         recv = arena.new_empty(world)
         edges = fwd.new_empty(experts + 1)
         programs, tile_rows, tile_words = 1, 32, 256
-        if (
-            rows == 128
-            and _short_mxfp8_slab_fits(slots, experts, input_dim, limit)
-            and output_stride == 2 * input_dim
-            and wire_stride >= input_dim + input_dim // 32
-            and wire_stride % 16 == 0
-        ):
-            words, scales = input_dim // 4, input_dim // 128
+        layout = _packed_input_layout(
+            input_format, slots, experts, rows, limit, output_stride, wire_stride
+        )
+        if layout is not None:
+            words, fields = layout
+            if input_format == BlockScaledFormat.NVFP4 and rows == 128 and words == 32:
+                # One warp covers the packed row. Pad half an expert slab per CTA.
+                tile_rows = 64
             tile_words = min(tile_words, triton.next_power_of_2(words))
-            packed_input = arena.new_empty(experts * rows * (words + scales))
+            packed_input = arena.new_empty(experts * rows * fields)
             programs += (world * tokens + experts * (rows // tile_rows)) * triton.cdiv(
                 words, tile_words
             )
@@ -232,9 +256,10 @@ def route(
             check_capacity,
             helion_routing_checked._STATUS,
             packed_input=packed_input,
-            input_dim=input_dim if packed_input is not None else 0,
+            input_dim=output_stride // 2 if packed_input is not None else 0,
             INPUT_TILE_ROWS=tile_rows,
             INPUT_TILE_WORDS=tile_words,
+            NVFP4=packed_input is not None and input_format == BlockScaledFormat.NVFP4,
         )
     elif lanes:
         if check_capacity:
@@ -423,8 +448,16 @@ def inference_rows(
 ) -> torch.Tensor:
     """Publish the packed input, run the expert projections, and fence the returned route rows."""
     from .._blockscaled import _ep_barrier, _local_blockscaled_dispatch_view
-    from . import mxfp8 as family
 
+    if cfg.format == BlockScaledFormat.NVFP4:
+        from . import nvfp4 as family
+
+        if not cfg.interleaved_fc13:
+            raise ValueError(
+                "prepare NVFP4 W13 with fuse_swiglu=True for Helion G8 inference"
+            )
+    else:
+        from . import mxfp8 as family
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     wire = _local_blockscaled_dispatch_view(x_TD, buffers.dispatch, cfg)
     routing = _routing_ids_view(buffers.routing, rank, ids_TK.shape)
@@ -478,7 +511,7 @@ def inference_rows(
         x_TD.size(1) * 2,
         max_recv_rows,
         direct_expert_inputs=True,
-        input_dim=x_TD.size(1),
+        input_format=cfg.format,
     )
     _initialize_fake_peer_scatter_output(buffers.combine)
     destinations = peer_outputs(buffers.combine, world, ids_TK.numel(), x_TD.size(1))
