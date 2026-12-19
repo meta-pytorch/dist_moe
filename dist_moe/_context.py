@@ -87,8 +87,55 @@ def _reshape_weights(
         num_local_experts = context.config.num_experts // dist.get_world_size(
             context.group
         )
+        hidden = context.hidden_dim
+        intermediate = context.config.intermediate_dim
+        if w13.shape != (num_local_experts * 2 * intermediate, hidden):
+            raise ValueError("flattened W13 must have shape [E_local * 2F, D]")
+        if w2.shape != (num_local_experts * hidden, intermediate):
+            raise ValueError("flattened W2 must have shape [E_local * D, F]")
         return (
-            w13.view(num_local_experts, -1, context.hidden_dim),
-            w2.view(num_local_experts, context.hidden_dim, -1),
+            w13.unflatten(0, (num_local_experts, 2 * intermediate)),
+            w2.unflatten(0, (num_local_experts, hidden)),
         )
     raise ValueError("w13 and w2 use incompatible expert-weight layouts")
+
+
+def _validate_weight_dimensions(
+    w13_EFD: torch.Tensor,
+    w2_EDF: torch.Tensor,
+    context: Context,
+) -> None:
+    """Check the logical expert dimensions shared by prepared and BF16 weights."""
+    world_size = dist.get_world_size(context.group)
+    num_local_experts = context.config.num_experts // world_size
+    if w13_EFD.ndim != 3 or w2_EDF.ndim != 3:
+        raise ValueError("w13_EFD and w2_EDF must be three-dimensional expert weights")
+    if w13_EFD.shape[0] != num_local_experts or w2_EDF.shape[0] != num_local_experts:
+        raise ValueError(f"weights must contain {num_local_experts} local experts")
+    if w13_EFD.shape[1] != 2 * w2_EDF.shape[2]:
+        raise ValueError(
+            "w13_EFD output dimension must be twice w2_EDF's input dimension"
+        )
+    if w2_EDF.shape[2] != context.config.intermediate_dim:
+        raise ValueError(
+            "weight intermediate dimension does not match "
+            f"config.intermediate_dim={context.config.intermediate_dim}"
+        )
+    if w13_EFD.shape[2] != context.hidden_dim or w2_EDF.shape[1] != context.hidden_dim:
+        raise ValueError("weight hidden dimensions do not match the context")
+
+
+def _validate_compute_weights(
+    w13_EFD: torch.Tensor,
+    w2_EDF: torch.Tensor,
+    context: Context,
+    device: torch.device,
+) -> None:
+    """Validate the BF16 compute weights after any user preprocessing."""
+    if w13_EFD.dtype != torch.bfloat16 or w2_EDF.dtype != torch.bfloat16:
+        raise TypeError("w13_EFD and w2_EDF compute weights must use torch.bfloat16")
+    _validate_weight_dimensions(w13_EFD, w2_EDF, context)
+    if w13_EFD.device != device or w2_EDF.device != device:
+        raise ValueError("all operation tensors must reside on the same CUDA device")
+    if not w13_EFD.is_contiguous() or not w2_EDF.is_contiguous():
+        raise ValueError("all operation tensors must be contiguous")

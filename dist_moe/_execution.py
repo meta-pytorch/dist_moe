@@ -106,8 +106,15 @@ class ExecutionOptions:
             retains only weak references to these parameters.
         weights_preprocess_fn: Materialize BF16 compute weights from compact
             source weights in forward and again immediately before backward.
+            Both BF16 and block-scaled calls pass each original source with
+            its original shape. Block-scaled calls previously grouped
+            flattened and gate-axis sources before calling this hook.
             It must be deterministic and return a contiguous CUDA tensor on
             the source device with a shape accepted for the same projection.
+            Ordinary autograd can reshape a trainable source's logical WGRAD
+            only when both have the same number of elements. For a different
+            count, supply a WGRAD destination or consume that projection's
+            gradient by returning ``None`` from ``wgrad_postprocess_fn``.
         experts_output_postprocess: Optional deterministic callable applied to
             each route-wise expert output before score weighting and top-k
             reduction, or ``RMSNormPostprocess`` for fused RMSNorm plus top-k
@@ -815,6 +822,55 @@ def _resolve_wgrad_destinations(
             output_dtype,
         ),
     )
+
+
+def _compact_wgrad_sources(
+    w13_source: torch.Tensor,
+    w2_source: torch.Tensor,
+    w13_compute: torch.Tensor,
+    w2_compute: torch.Tensor,
+    *,
+    save_for_backward: bool,
+    has_destination: bool,
+    postprocess: WgradPostprocessFn | None,
+) -> tuple[WgradName, ...]:
+    """Identify trainable sources whose logical WGRAD must be consumed by a hook."""
+    if not save_for_backward or has_destination:
+        return ()
+    compact: list[WgradName] = []
+    weights: tuple[tuple[WgradName, torch.Tensor, torch.Tensor], ...] = (
+        ("w13", w13_source, w13_compute),
+        ("w2", w2_source, w2_compute),
+    )
+    for name, source, compute in weights:
+        if source.requires_grad and source.numel() != compute.numel():
+            if postprocess is None:
+                raise ValueError(
+                    f"trainable {name} source has {source.numel()} elements but its "
+                    f"compute weight has {compute.numel()}; use a WGRAD destination "
+                    "or a WGRAD postprocess hook that consumes the gradient"
+                )
+            compact.append(name)
+    return tuple(compact)
+
+
+def _source_wgrad(
+    name: WgradName,
+    gradient: torch.Tensor | None,
+    shape: torch.Size | None,
+    *,
+    return_to_source: bool,
+    compact_sources: tuple[WgradName, ...],
+) -> torch.Tensor | None:
+    """Return a functional source gradient after the external WGRAD hooks have run."""
+    if not return_to_source or gradient is None:
+        return None
+    if name in compact_sources:
+        raise ValueError(
+            f"wgrad_postprocess_fn must return None to consume the logical {name} "
+            "gradient for a trainable source with a different element count"
+        )
+    return gradient if shape is None else gradient.view(shape)
 
 
 def _postprocess_wgrad(

@@ -795,8 +795,8 @@ def _apply_block_scaled_quant_producer(
     )
     producer_b = producer_b.to(tl.float32)
     if CLAMPED:
-        g = tl.minimum(primary, LIMIT)
-        u = tl.minimum(tl.maximum(producer_b, -LIMIT), LIMIT)
+        g = tl.minimum(primary, LIMIT, propagate_nan=tl.PropagateNan.ALL)
+        u = tl.clamp(producer_b, -LIMIT, LIMIT, propagate_nan=tl.PropagateNan.ALL)
         return g * sigmoid(ALPHA * g, FAST_MATH=FAST_MATH) * (u + 1.0)
     return primary * sigmoid(primary, FAST_MATH=FAST_MATH) * producer_b
 
@@ -843,16 +843,16 @@ def _apply_block_scaled_quant_dxy_fwd_producer(
     x = x.to(tl.float32)
     y = y.to(tl.float32)
     if CLAMPED:
-        # Op for op the bf16 swiglu_bwd kernel, incl. its strict clamp masks.
-        g = tl.minimum(x, LIMIT)
-        u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
+        # Match the BF16 gate, including its NaN and boundary gradients.
+        g = tl.minimum(x, LIMIT, propagate_nan=tl.PropagateNan.ALL)
+        u = tl.clamp(y, -LIMIT, LIMIT, propagate_nan=tl.PropagateNan.ALL)
         s = sigmoid(ALPHA * g, FAST_MATH=FAST_MATH)
         silu = g * s
         d_silu = s + ALPHA * g * s * (1.0 - s)
         dx = dz * (u + 1.0) * d_silu
         dx = tl.where(x > LIMIT, 0.0, dx)
         dy = dz * silu
-        dy = tl.where((y > LIMIT) | (y < -LIMIT), 0.0, dy)
+        dy = tl.where((y >= -LIMIT) & (y <= LIMIT), dy, 0.0)
         return dx, dy, silu * (u + 1.0)
     sigmoid_x = sigmoid(x, FAST_MATH=FAST_MATH)
     x_sigmoid = x * sigmoid_x

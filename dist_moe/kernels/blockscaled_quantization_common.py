@@ -863,13 +863,13 @@ def _fma_f32x2(a, b, c):
 
 @dsl_user_op
 def _fmin_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
-    """`min.f32`: NaN-ignoring, the same PTX `tl.minimum` lowers to."""
+    """Use the NaN-propagating minimum used by the clamped Triton gate."""
     return Float32(
         fmin(
             T.f32(),
             Float32(a).ir_value(loc=loc, ip=ip),
             Float32(b).ir_value(loc=loc, ip=ip),
-            nan=False,
+            nan=True,
             loc=loc,
             ip=ip,
         )
@@ -883,8 +883,14 @@ def _swiglu_clamped_preacts_f32(
     limit: cutlass.Constexpr[float],
 ):
     g = _fmin_f32(x, Float32(limit))
-    u = _fmin_f32(cute.arch.fmax(y, Float32(-limit)), Float32(limit))
+    u = _fmin_f32(_fmax_nan(y, Float32(-limit)), Float32(limit))
     return g, u
+
+
+@cute.jit
+def _clamped_up_gradient(dy: Float32, y: Float32, limit: cutlass.Constexpr[float]):
+    """Keep the up gradient inside the closed interval, including both bounds."""
+    return dy if (y >= Float32(-limit)) & (y <= Float32(limit)) else Float32(_FP32_ZERO)
 
 
 @cute.jit
@@ -912,9 +918,8 @@ def _swiglu_clamped_bwd_f32(
 ):
     """Clamped SwiGLU backward; returns `(dx, dy, h2)`.
 
-    Op for op the Triton `swiglu_bwd` kernel. The grad is zeroed only strictly
-    outside the clamp, and `s + alpha*g*s*(1-s)` uses the FMA Triton emits, so
-    the two backends stay bitwise equal.
+    The finite clamp boundaries retain their gradient. A NaN up value has
+    zero up gradient. The sigmoid derivative uses the same FMA as Triton.
     """
     g, u = _swiglu_clamped_preacts_f32(x, y, limit)
     s = _sigmoid_f32(Float32(alpha) * g, fast_math)
@@ -924,8 +929,7 @@ def _swiglu_clamped_bwd_f32(
     dx = dz * u_plus_one * d_silu
     dx = Float32(_FP32_ZERO) if x > Float32(limit) else dx
     dy = dz * silu
-    dy = Float32(_FP32_ZERO) if y > Float32(limit) else dy
-    dy = Float32(_FP32_ZERO) if y < Float32(-limit) else dy
+    dy = _clamped_up_gradient(dy, y, limit)
     return dx, dy, silu * u_plus_one
 
 
@@ -1124,10 +1128,8 @@ def _swiglu_clamped_bwd_f32x2(
     h2_f32x2 = _mul_f32x2(silu_f32x2, u_plus_one_f32x2)
     dx0 = Float32(_FP32_ZERO) if x_f32x2[0] > Float32(limit) else dx_f32x2[0]
     dx1 = Float32(_FP32_ZERO) if x_f32x2[1] > Float32(limit) else dx_f32x2[1]
-    dy0 = Float32(_FP32_ZERO) if y_f32x2[0] > Float32(limit) else dy_f32x2[0]
-    dy0 = Float32(_FP32_ZERO) if y_f32x2[0] < Float32(-limit) else dy0
-    dy1 = Float32(_FP32_ZERO) if y_f32x2[1] > Float32(limit) else dy_f32x2[1]
-    dy1 = Float32(_FP32_ZERO) if y_f32x2[1] < Float32(-limit) else dy1
+    dy0 = _clamped_up_gradient(dy_f32x2[0], y_f32x2[0], limit)
+    dy1 = _clamped_up_gradient(dy_f32x2[1], y_f32x2[1], limit)
     return (dx0, dx1), (dy0, dy1), h2_f32x2
 
 

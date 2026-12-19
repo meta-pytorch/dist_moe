@@ -23,6 +23,7 @@ _EXPECTED_TRAP_ERRORS = (
     "device-side assert",
     "illegal instruction",
     "unspecified launch failure",
+    "cudaerrorlaunchfailure (error code: 719)",
 )
 
 
@@ -70,15 +71,17 @@ def _make_inputs(
     )
 
 
-def _run_mismatched_worker(*, inference: bool) -> None:
+def _run_mismatched_worker(*, inference: bool, helion: bool = False) -> None:
     """Pass unequal physical T and require every routing kernel to trap."""
     local_rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
     dist.init_process_group("nccl")
-    max_num_tokens, hidden_dim, intermediate_dim = 4, 128, 128
+    max_num_tokens = 4
+    hidden_dim = intermediate_dim = 256 if helion else 128
     num_tokens = max_num_tokens - int(local_rank == 1)
     config = dist_moe.Config(
+        backend="helion" if helion else "native",
         max_num_local_input_tokens=max_num_tokens,
         hidden_dim=hidden_dim,
         intermediate_dim=intermediate_dim,
@@ -86,7 +89,7 @@ def _run_mismatched_worker(*, inference: bool) -> None:
         num_experts=dist.get_world_size(),
         max_moe_layers_per_activation_slot=1,
         num_activation_slots=0 if inference else 1,
-        block_scaled=dist_moe.BlockScaledConfig() if inference else None,
+        block_scaled=dist_moe.BlockScaledConfig() if inference and not helion else None,
         inference=inference,
     )
     context = dist_moe.create_context(
@@ -100,8 +103,7 @@ def _run_mismatched_worker(*, inference: bool) -> None:
         intermediate_dim=intermediate_dim,
         requires_grad=not inference,
     )
-    if inference:
-        assert config.block_scaled is not None
+    if inference and config.block_scaled is not None:
         w13_weight = dist_moe.prepare_block_scaled_weight(
             w13_EFD,
             config.block_scaled,
@@ -125,7 +127,7 @@ def _run_mismatched_worker(*, inference: bool) -> None:
                 context,
             )
         torch.cuda.synchronize(device)
-    except RuntimeError as error:
+    except Exception as error:
         if not any(
             fragment in str(error).lower() for fragment in _EXPECTED_TRAP_ERRORS
         ):
@@ -135,7 +137,9 @@ def _run_mismatched_worker(*, inference: bool) -> None:
     raise AssertionError("unequal peer token counts did not trigger a device trap")
 
 
-def _run_capacity_overflow_worker(*, block_scaled: bool, inference: bool) -> None:
+def _run_capacity_overflow_worker(
+    *, block_scaled: bool, inference: bool, helion: bool = False
+) -> None:
     """Route every token to rank zero and require the earliest capacity trap.
 
     Routing pointer tables are sized to the receive capacity rather than the
@@ -148,8 +152,9 @@ def _run_capacity_overflow_worker(*, block_scaled: bool, inference: bool) -> Non
     torch.cuda.set_device(device)
     dist.init_process_group("nccl")
     num_tokens = 512 if block_scaled else 8
-    hidden_dim = intermediate_dim = 256 if block_scaled else 128
+    hidden_dim = intermediate_dim = 256 if block_scaled or helion else 128
     config = dist_moe.Config(
+        backend="helion" if helion else "native",
         max_num_local_input_tokens=num_tokens,
         hidden_dim=hidden_dim,
         intermediate_dim=intermediate_dim,
@@ -197,7 +202,7 @@ def _run_capacity_overflow_worker(*, block_scaled: bool, inference: bool) -> Non
                 context,
             )
         torch.cuda.synchronize(device)
-    except RuntimeError as error:
+    except Exception as error:
         if not any(
             fragment in str(error).lower() for fragment in _EXPECTED_TRAP_ERRORS
         ):
@@ -265,6 +270,52 @@ def _run_invalid_expert_id_worker(*, block_scaled: bool, expert_id: int) -> None
     raise AssertionError("invalid expert ID did not trigger a device trap")
 
 
+@pytest.mark.gpus_needed_2
+@pytest.mark.gb10x
+@pytest.mark.parametrize("mismatch", (True, False))
+def test_helion_training_bounded_routing_errors(mismatch: bool) -> None:
+    """Keep native token-count and numeric capacity diagnostics on the two-rank packed route."""
+    if torch.cuda.device_count() < 2 or any(
+        torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3))
+        for rank in range(2)
+    ):
+        pytest.skip("Helion BF16 routing requires two SM100 or SM103 devices")
+    pytest.importorskip("helion.dist_moe")
+    command = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--local-addr=127.0.0.1",
+        "--nproc-per-node=2",
+        str(Path(__file__).resolve()),
+        "--worker",
+        "--helion",
+        "--training" if mismatch else "--capacity-overflow",
+    ]
+    # Attribute the deliberate fatal launch to the guard. A later CuTe launch
+    # can otherwise surface the pending CUDA error through its own driver binding.
+    completed = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
+    )
+    output = completed.stdout + completed.stderr
+    if mismatch:
+        assert completed.returncode == 0, output
+        assert output.count("EXPECTED_DIST_MOE_TOKEN_COUNT_TRAP") == 2, output
+        assert "DistMoE scratch capacity exceeded" not in output, output
+    else:
+        assert completed.returncode != 0, output
+        assert "EXPECTED_DIST_MOE_SCRATCH_CAPACITY_TRAP" in output, output
+        assert "DistMoE scratch capacity exceeded" in output, output
+        assert "required_receive_rows: 16" in output, output
+        assert "total_scratch_capacity_rows: 4" in output, output
+    assert "illegal memory access" not in output.lower(), output
+
+
 @pytest.mark.gpus_needed_4
 @pytest.mark.gb10x
 @pytest.mark.parametrize("inference", (False, True))
@@ -285,6 +336,7 @@ def test_unequal_peer_token_counts_trap_before_routing(inference: bool) -> None:
     output = completed.stdout + completed.stderr
     assert completed.returncode == 0, output
     assert output.count("EXPECTED_DIST_MOE_TOKEN_COUNT_TRAP") == 4, output
+    assert "DistMoE scratch capacity exceeded" not in output, output
 
 
 @pytest.mark.gpus_needed_4
@@ -367,6 +419,7 @@ if __name__ == "__main__":
     mode.add_argument("--inference", action="store_true")
     mode.add_argument("--capacity-overflow", action="store_true")
     mode.add_argument("--invalid-id", type=int)
+    parser.add_argument("--helion", action="store_true")
     parser.add_argument("--block-scaled", action="store_true")
     parser.add_argument("--overflow-inference", action="store_true")
     args = parser.parse_args()
@@ -379,6 +432,7 @@ if __name__ == "__main__":
         _run_capacity_overflow_worker(
             block_scaled=args.block_scaled,
             inference=args.overflow_inference,
+            helion=args.helion,
         )
     else:
-        _run_mismatched_worker(inference=args.inference)
+        _run_mismatched_worker(inference=args.inference, helion=args.helion)
