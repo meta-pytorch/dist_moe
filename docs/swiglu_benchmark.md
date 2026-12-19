@@ -55,3 +55,35 @@ python benchmarks/swiglu.py --fake-ep-size 4 --output results/preflight-4.json
 One CUDA device constructs each fake rank's local context; forward/backward
 FakeTensor propagation validates metadata and memory planning without running
 the expert kernels. Its `timing` field is intentionally null.
+
+## Backend and inference comparisons
+
+Use `--backend native` or `--backend helion` with `--phase inference` or
+`--phase training`. The defaults select native training. For a two-rank GB300
+decode comparison, run both backends with the same inputs and timing windows.
+
+```bash
+torchrun --standalone --nproc-per-node=2 benchmarks/swiglu.py \
+  --backend helion --phase inference --shape decode --pipeline bf16 \
+  --activation swiglu --routing padded --warmup 3 --windows 60 \
+  --steps-per-window 10 --profile-steps 0 --output decode-helion.json
+```
+
+The shape presets are smoke, decode, upstream, large-batch, and ultra-prefill.
+Individual dimensions override the preset. Balanced routing cycles through
+all experts. Padded routing removes the last route on every fourth token.
+Concentrated routing preserves each slot’s destination rank and uses at most
+`top_k` experts on that rank. If each rank already has at most `top_k` experts,
+this produces the balanced assignment.
+
+Inference prepares weights before timing and checks the captured output against
+eager execution. Use `--weight-layout canonical` for ordinary row-major BF16
+or canonical packed low-precision weights. `--weight-layout block-major` selects
+native BF16 block-major weights, and `--weight-layout interleaved` prepares the
+G8 low-precision or native BF16 gate/up layout. Native BF16 interleaved W13
+supports SwiGLU and clamped SwiGLU. Native MXFP8 Mega also supports SiTU-GLU
+with interleaved W13. The default, `auto`, follows the benchmark’s
+preparation policy for that backend and pipeline.
+Use `--pipeline staged` and `--pipeline mega` for MXFP8, and
+`--pipeline nvfp4-staged` and `--pipeline nvfp4-mega` for NVFP4 inference.
+Compare the median maximum-rank CUDA times for the same workload.

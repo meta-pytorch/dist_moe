@@ -39,14 +39,18 @@ from ._context import (
     _register_context,
     _reshape_weights,
     _unregister_context,
+    _validate_compute_weights,
+    _validate_weight_dimensions,
 )
 from ._execution import (
     _KernelAutogradContext,
+    _compact_wgrad_sources,
     _postprocess_wgrad,
     _resolve_execution_options,
     _resolve_parameter_grad_destinations,
     _resolve_wgrad_destinations,
     _resolve_wgrad_output_dtype,
+    _source_wgrad,
     _weak_parameter_ref,
     _wgrad_accumulation_destinations,
     _WgradDestination,
@@ -75,6 +79,7 @@ from .formats import (
     SWIGLU_CLAMP_LIMIT_DEFAULT,
 )
 from .kernels._grouped_gemm_config import NATIVE_SWIZZLE_GROUP_SIZE
+from .kernels._tensor_views import _read_only_kernel_input
 
 if TYPE_CHECKING:
     from ._activation_buffer import (
@@ -290,6 +295,7 @@ class BlockScaledConfig:
         }
         if self.format not in supported:
             raise ValueError(f"unsupported DistMoE block-scaled format {self.format}")
+        object.__setattr__(self, "format", BlockScaledFormat(self.format))
         if self.fast_math and self.format is BlockScaledFormat.NVFP4:
             raise ValueError("fast_math is supported only by the MXFP8 fused path")
         if self.pipeline not in ("staged", "mega"):
@@ -400,6 +406,15 @@ class Config:
             for direct in-place accumulation, then existing gradient storage or
             the parameter dtype. Ordinary functional WGRAD falls back to the
             compute-weight dtype.
+        backend: Expert kernel implementation. The default is native. The
+            optional Helion backend supports BF16 training and inference on
+            SM100/SM103, MXFP8 training and inference on SM103, and NVFP4
+            inference on SM103. It uses device-resident scratch and its own
+            GEMM scheduling. All three precisions require hidden width divisible
+            by 256 and intermediate width divisible by 128. BF16 uses row-major
+            weights and supports training clip statistics.
+            See the README for block-scaled weight layouts.
+            With Helion 1.6.4 use native for clamped SwiGLU with NaN inputs.
         inference: Whether the context is permanently specialized for
             inference routing, layouts, formats, and scratch-only planning.
             Per-call `torch.no_grad()` evaluation on a training context is
@@ -427,6 +442,7 @@ class Config:
     inference: bool = False
     situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT
     situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT
+    backend: Literal["native", "helion"] = "native"
 
     def __post_init__(self) -> None:  # noqa: C901
         """Validate static execution parameters.
@@ -435,6 +451,27 @@ class Config:
             ValueError: If a numeric configuration value is invalid.
             TypeError: If non-``None`` ``wgrad_dtype`` is not BF16 or FP32.
         """
+        if self.backend not in ("native", "helion"):
+            raise ValueError(f"unknown expert backend: {self.backend!r}")
+        if self.backend == "helion":
+            if self.block_scaled is not None:
+                if self.block_scaled.kernel_config is not None:
+                    raise ValueError(
+                        "native block-scaled kernel tuning requires backend='native'"
+                    )
+                if self.block_scaled.fast_math:
+                    raise ValueError(
+                        "Helion MXFP8 uses the precise SwiGLU gate and requires fast_math=False"
+                    )
+            if self.hidden_dim % 256 or self.intermediate_dim % 128:
+                raise ValueError(
+                    "Helion grouped projections require hidden_dim divisible by 256 "
+                    "and intermediate_dim divisible by 128"
+                )
+            if self.bf16_grouped_gemm_preset is not None or self.num_sms is not None:
+                raise ValueError(
+                    "native GEMM presets and num_sms require backend='native'"
+                )
         if (
             min(
                 self.max_num_local_input_tokens,
@@ -594,9 +631,9 @@ class MemoryPlan:
         vmm_device_scratch_section_bytes: Mapped hot device-scratch size.
         vmm_padding_bytes: Physical bytes added for VMM alignment and PyTorch
             caching-allocator block rounding.
-        inference_operand_bytes: Device-resolved physical Mega inference
-            operand requirement. ``None`` for VMM, non-Mega execution, or a
-            plan without a resolved device/SM count.
+        inference_operand_bytes: Static inference operands reserved inside
+            device scratch, including native Mega operands or the bounded
+            Helion BF16 peer copy. None when the path has no static reservation.
     """
 
     balanced_recv_rows: int
@@ -710,7 +747,7 @@ class MemoryPlan:
         ]
         if self.inference_operand_bytes is not None:
             lines.append(
-                "  physical Mega inference operands: "
+                "  static inference operands: "
                 f"{_size(self.inference_operand_bytes)} (within device scratch)"
             )
         if self.vmm_granularity_bytes is not None:
@@ -998,9 +1035,34 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
             host_scratch = max(0, total_scratch - device_scratch)
         else:
             host_scratch = model_config.host_scratch_mem_size(total_factor)
+    if config.backend == "helion" and host_scratch > 0:
+        raise ValueError(
+            "Helion expert workspaces require device-resident scratch; "
+            "use backend='native' for VMM host spill"
+        )
+
     inference_operand_bytes = None
     if (
-        config.inference
+        config.backend == "helion"
+        and config.inference
+        and config.block_scaled is None
+        and config.vmm is None
+        and ep_size == 2
+        and config.num_experts // ep_size <= 8
+    ):
+        # One routing CTA can stage the other rank's BF16 input in the
+        # existing scratch prefix. Reserve only the largest copy that fits.
+        row_bytes = config.hidden_dim * torch.bfloat16.itemsize
+        copy_rows = min(
+            config.max_num_local_input_tokens,
+            1024 // (ep_size * config.top_k),
+            device_scratch // row_bytes,
+        )
+        if copy_rows:
+            inference_operand_bytes = copy_rows * row_bytes
+    elif (
+        config.backend == "native"
+        and config.inference
         and config.block_scaled is not None
         and config.block_scaled.pipeline == "mega"
         and config.vmm is None
@@ -1250,6 +1312,10 @@ class Context:
         config: Static execution configuration.
         memory_plan: Resolved activation, device-scratch, and host-scratch layout.
         _context_id: Process-local custom-operation identifier.
+        _helion_activation_address_1: Stable device pointer to BF16 activation
+            storage for the Helion gate or bounded peer copy.
+        _helion_factors: Optional context-owned activation tables used by Helion.
+        _helion_wgrad_stream: Stream for independent functional MXFP8 weight gradients.
         _vmm_pool: Private PyTorch memory pool owning a VMM allocation.
         _closed: Whether this context has been closed.
         _vmm_teardown_device: Device whose failed VMM teardown remains retryable.
@@ -1261,9 +1327,12 @@ class Context:
     config: Config
     memory_plan: MemoryPlan | None
     _context_id: str
+    _helion_activation_address_1: torch.Tensor | None = None
     _vmm_pool: Any | None = None
     _closed: bool = False
     _vmm_teardown_device: int | None = None
+    _helion_factors: tuple[torch.Tensor, ...] | None = None
+    _helion_wgrad_stream: torch.cuda.Stream | None = None
 
     def __init__(self) -> None:
         """Reject construction outside :func:`create_context`.
@@ -1294,6 +1363,25 @@ class Context:
         context.config = config
         context.memory_plan = memory_plan
         context._context_id = context_id
+        if (
+            config.backend == "helion"
+            and config.block_scaled is None
+            and activation_buffer is not None
+            and (
+                not config.inference
+                or (
+                    memory_plan is not None
+                    and memory_plan.inference_operand_bytes is not None
+                )
+            )
+        ):
+            # Captured BF16 gates and bounded peer copies read a stable arena base.
+            context._helion_activation_address_1 = torch.full(
+                (1,),
+                activation_buffer.buffer.data_ptr(),
+                dtype=torch.int64,
+                device=activation_buffer.buffer.device,
+            )
         context._vmm_pool = vmm_pool
         context._closed = False
         context._vmm_teardown_device = None
@@ -1581,6 +1669,7 @@ def _create_comm_buffers(
         top_k=config.top_k,
         group=group,
         device=device,
+        separate_payload=config.backend == "helion",
         emulate_peer_buffers=emulate_peer_buffers,
     )
     initialize_multimem_barrier_workspace(
@@ -1607,7 +1696,7 @@ def create_context(  # noqa: C901
     or CUDA-graph capture and close it only after all captured replays stop.
 
     Args:
-        group: Expert-parallel process group.
+        group: Expert-parallel group with a power-of-two rank count.
         config: Static distributed MoE configuration.
         device: CUDA device, defaulting to the current device.
         emulate_peer_buffers: Whether every virtual peer should alias local
@@ -1620,19 +1709,49 @@ def create_context(  # noqa: C901
     Raises:
         ValueError: If shapes or expert partitioning are invalid.
         RuntimeError: If CUDA is unavailable.
+        ImportError: If the selected Helion kernel provider is unavailable.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("CuTe distributed MoE requires CUDA")
     world_size = dist.get_world_size(group)
+    # The routing kernels partition a power-of-two CTA grid across ranks.
+    if world_size < 1 or world_size & (world_size - 1):
+        raise ValueError(
+            f"expert-parallel group size must be a power of two, got {world_size}"
+        )
     if config.num_experts % world_size != 0:
         raise ValueError(
             f"num_experts={config.num_experts} must be divisible by "
             f"world_size={world_size}"
         )
     device = _resolve_cuda_device(device)
+    helion_factors = None
+    if config.backend == "helion":
+        if config.block_scaled is None:
+            from ._helion.bf16 import validate_device
+
+            validate_device(device)
+        else:
+            from ._helion.blockscaled import validate
+
+            validate(config, world_size, device)
     plan = plan_memory(config, world_size, device=device)
     if emulate_peer_buffers is None:
         emulate_peer_buffers = is_fake_process_group(group)
+    if (
+        config.backend == "helion"
+        and config.block_scaled is not None
+        and config.block_scaled.format == BlockScaledFormat.MXFP8_E4M3
+    ):
+        from ._helion.mxfp8 import prepare_factors
+
+        helion_factors = prepare_factors(
+            config,
+            device,
+            world_size,
+            plan.total_scratch_capacity_rows,
+            real_peers=not emulate_peer_buffers and not is_fake_process_group(group),
+        )
     logger.info("%s", plan.explain())
     assert emulate_peer_buffers is not None
     uses_vmm = plan.uses_host_scratch
@@ -1741,17 +1860,24 @@ def create_context(  # noqa: C901
             context_id=context_id,
             vmm_pool=vmm_pool,
         )
+        context._helion_factors = helion_factors
+        if (
+            config.backend == "helion"
+            and config.block_scaled is not None
+            and not config.inference
+        ):
+            context._helion_wgrad_stream = torch.cuda.Stream(device=device)
         _register_context(context_id, context)
     return context
 
 
-def _validate_routing_shape(
+def _validate_routing_inputs(
     x_TD: torch.Tensor,
     topk_expert_ids_TK: torch.Tensor,
     topk_scores_TK: torch.Tensor,
     context: Context,
 ) -> None:
-    """Validate one bounded physical token and routing shape.
+    """Validate the physical token and routing tensors for every weight layout.
 
     Args:
         x_TD: Local input tokens.
@@ -1760,8 +1886,21 @@ def _validate_routing_shape(
         context: Pre-allocated execution context.
 
     Raises:
-        ValueError: If any physical shape exceeds the context contract.
+        ValueError: If the shapes, devices or strides do not match the context.
+        TypeError: If token, expert ID or score dtypes are unsupported.
     """
+    if x_TD.dtype != torch.bfloat16:
+        raise TypeError("x_TD must use torch.bfloat16")
+    if topk_expert_ids_TK.dtype not in (torch.int32, torch.int64):
+        raise TypeError("topk_expert_ids_TK must use torch.int32 or torch.int64")
+    if topk_scores_TK.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("topk_scores_TK must use torch.bfloat16 or torch.float32")
+    tensors = (x_TD, topk_expert_ids_TK, topk_scores_TK)
+    device = context.buffers.routing.buffer_ptrs_tensor.device
+    if any(t.device != device for t in tensors):
+        raise ValueError("all operation tensors must reside on the same CUDA device")
+    if any(not t.is_contiguous() for t in tensors):
+        raise ValueError("all operation tensors must be contiguous")
     if x_TD.ndim != 2 or x_TD.shape[1] != context.hidden_dim:
         raise ValueError(
             f"x_TD must have shape [T, {context.hidden_dim}], got {tuple(x_TD.shape)}"
@@ -1782,72 +1921,6 @@ def _validate_routing_shape(
         raise ValueError(
             f"topk_expert_ids_TK and topk_scores_TK must have shape {expected_routing_shape}"
         )
-
-
-def _validate_inputs(  # noqa: C901
-    x_TD: torch.Tensor,
-    topk_expert_ids_TK: torch.Tensor,
-    topk_scores_TK: torch.Tensor,
-    w13_EFD: torch.Tensor,
-    w2_EDF: torch.Tensor,
-    context: Context,
-    *,
-    allow_compact_weights: bool = False,
-) -> None:
-    """Validate the operation contract before launching kernels.
-
-    Args:
-        x_TD: Local input tokens.
-        topk_expert_ids_TK: Precomputed global expert IDs.
-        topk_scores_TK: Precomputed expert weights.
-        w13_EFD: Local fused gate/up-projection weights.
-        w2_EDF: Local down-projection weights.
-        context: Pre-allocated execution context.
-        allow_compact_weights: Whether prepared operands make source-weight
-            dtype irrelevant to compute.
-
-    Raises:
-        ValueError: If tensor shapes, devices, or layouts are invalid.
-        TypeError: If activation or weight dtypes are not BF16.
-    """
-    if x_TD.dtype != torch.bfloat16:
-        raise TypeError("x_TD must use torch.bfloat16")
-    if not allow_compact_weights and (
-        w13_EFD.dtype != torch.bfloat16 or w2_EDF.dtype != torch.bfloat16
-    ):
-        raise TypeError("w13_EFD and w2_EDF compute weights must use torch.bfloat16")
-    if topk_expert_ids_TK.dtype not in (torch.int32, torch.int64):
-        raise TypeError("topk_expert_ids_TK must use torch.int32 or torch.int64")
-    if topk_scores_TK.dtype not in (torch.bfloat16, torch.float32):
-        raise TypeError("topk_scores_TK must use torch.bfloat16 or torch.float32")
-    _validate_routing_shape(
-        x_TD,
-        topk_expert_ids_TK,
-        topk_scores_TK,
-        context,
-    )
-    world_size = dist.get_world_size(context.group)
-    num_local_experts = context.config.num_experts // world_size
-    if w13_EFD.ndim != 3 or w2_EDF.ndim != 3:
-        raise ValueError("w13_EFD and w2_EDF must be three-dimensional expert weights")
-    if w13_EFD.shape[0] != num_local_experts or w2_EDF.shape[0] != num_local_experts:
-        raise ValueError(f"weights must contain {num_local_experts} local experts")
-    if w13_EFD.shape[1] != 2 * w2_EDF.shape[2]:
-        raise ValueError(
-            "w13_EFD output dimension must be twice w2_EDF's input dimension"
-        )
-    if w2_EDF.shape[2] != context.config.intermediate_dim:
-        raise ValueError(
-            "weight intermediate dimension does not match "
-            f"config.intermediate_dim={context.config.intermediate_dim}"
-        )
-    if w13_EFD.shape[2] != context.hidden_dim or w2_EDF.shape[1] != context.hidden_dim:
-        raise ValueError("weight hidden dimensions do not match the context")
-    tensors = (x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF)
-    if any(t.device != x_TD.device for t in tensors):
-        raise ValueError("all operation tensors must reside on the same CUDA device")
-    if any(not t.is_contiguous() for t in tensors):
-        raise ValueError("all operation tensors must be contiguous")
 
 
 def _ep_barrier(
@@ -1937,9 +2010,22 @@ class _Bf16Autograd(torch.autograd.Function):
             w13_EFD = options.weights_preprocess_fn(w13_source)
             w2_EDF = options.weights_preprocess_fn(w2_source)
         w13_EFD, w2_EDF = _reshape_weights(w13_EFD, w2_EDF, context)
-        _validate_inputs(
-            x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF, context
-        )
+        _validate_routing_inputs(x_TD, topk_expert_ids_TK, topk_scores_TK, context)
+        _validate_compute_weights(w13_EFD, w2_EDF, context, x_TD.device)
+        if options.weights_preprocess_fn is not None:
+            ctx.compact_wgrad_sources = _compact_wgrad_sources(
+                w13_source,
+                w2_source,
+                w13_EFD,
+                w2_EDF,
+                save_for_backward=save_for_backward,
+                has_destination=options.wgrad_destination_fn is not None,
+                postprocess=options.wgrad_postprocess_fn,
+            )
+        if context.config.backend == "helion":
+            from ._helion.bf16 import aligned_weight
+
+            w13_EFD, w2_EDF = aligned_weight(w13_EFD), aligned_weight(w2_EDF)
         activation_buffer = context.activation_buffer
         assert activation_buffer is not None
         context_storages = (
@@ -1996,6 +2082,8 @@ class _Bf16Autograd(torch.autograd.Function):
 
         config = context.config
         scratch_only = config.inference or not save_for_backward
+        if config.inference:
+            topk_scores_TK = _read_only_kernel_input(topk_scores_TK)
         buffers = context.buffers
         postprocess = _resolve_experts_output_postprocess_fn(
             options.experts_output_postprocess,
@@ -2004,6 +2092,11 @@ class _Bf16Autograd(torch.autograd.Function):
             topk_scores_TK=topk_scores_TK,
             inference_mode=config.inference,
             zero_out_padded_callback_inputs=(options.zero_out_padded_callback_inputs),
+            helion_inference_reducer=(
+                config.inference
+                and config.backend == "helion"
+                and context.group.size() == 2
+            ),
         )
         num_local_input_tokens = x_TD.shape[0]
         local_rank = dist.get_rank(context.group)
@@ -2016,11 +2109,7 @@ class _Bf16Autograd(torch.autograd.Function):
             buffers.routing,
             local_rank,
         )
-        dispatch_local_TD = buffers.dispatch.hdl.get_buffer(
-            local_rank,
-            x_TD.shape,
-            x_TD.dtype,
-        )
+        dispatch_local_TD = buffers.dispatch.local(x_TD.shape, x_TD.dtype)
 
         # 2. Publish routing and activation payloads before deriving peer
         # pointers. Every rank observes both payloads after the same barrier.
@@ -2036,6 +2125,20 @@ class _Bf16Autograd(torch.autograd.Function):
             )
             _ep_barrier(buffers.dispatch)
 
+        if config.backend == "helion" and config.inference:
+            from ._helion.bf16 import expert_rows
+
+            h3_MD = expert_rows(context, x_TD, topk_expert_ids_TK, w13_EFD, w2_EDF)
+            _ep_barrier(buffers.combine)
+            output_TD, _, _, _ = postprocess.forward(
+                h3_MD[: num_local_input_tokens * context.top_k],
+                topk_scores_TK,
+                output_dtype=x_TD.dtype,
+                save=False,
+            )
+            ctx.mark_non_differentiable(output_TD)
+            return output_TD
+
         # Routing zeroes the grouped-GEMM counters, so the GEMM launches skip
         # their own memsets. It zeroes only those this call's tiles can touch, and
         # swiglu_fwd sizes its grid the same way: at most max_recv_rows rows arrive.
@@ -2046,37 +2149,55 @@ class _Bf16Autograd(torch.autograd.Function):
             topk=context.top_k,
             num_local_experts=num_local_experts,
         )
-        dispatch_counter_storage = allocate_activation_buffer_counter_storage(
-            activation_buffer=activation_buffer.buffer, w=w13_EFD, is_dispatch=True
-        )
-        combine_counter_storage = allocate_activation_buffer_counter_storage(
-            activation_buffer=activation_buffer.buffer, w=w2_EDF, is_dispatch=False
-        )
-        num_touched_counters = activation_buffer_counter_count(
-            routed_rows=max_recv_rows, num_groups=num_local_experts
-        )
-
+        expert_routes = None
+        forward_placement = None
         with record_function("dist_moe_routing"):
             assert context.memory_plan is not None
-            routing = dist_dispatch_routing(
-                tokens=x_TD,
-                expert_ids=topk_expert_ids_TK,
-                num_experts=config.num_experts,
-                group=context.group,
-                comm_buffer=buffers,
-                generate_bwd_gather_ptrs=not scratch_only,
-                use_low_latency=config.inference,
-                max_num_recv_tokens=context.memory_plan.total_scratch_capacity_rows,
-                counter_workspaces=(
-                    dispatch_counter_storage[:num_touched_counters],
-                    combine_counter_storage[:num_touched_counters],
-                ),
-            )
+            if config.backend == "helion":
+                from ._helion.bf16_training import training_routes
 
-        num_recv_rows_1 = routing.num_tokens_per_rank[local_rank : local_rank + 1]
-        # Only backward keeps the count past this call.
-        if save_for_backward:
-            num_recv_rows_1 = num_recv_rows_1.clone()
+                expert_routes = training_routes(
+                    context, x_TD, topk_expert_ids_TK, save_for_backward
+                )
+            if expert_routes is None:
+                dispatch_counter_storage = allocate_activation_buffer_counter_storage(
+                    activation_buffer=activation_buffer.buffer,
+                    w=w13_EFD,
+                    is_dispatch=True,
+                )
+                combine_counter_storage = allocate_activation_buffer_counter_storage(
+                    activation_buffer=activation_buffer.buffer,
+                    w=w2_EDF,
+                    is_dispatch=False,
+                )
+                num_touched_counters = activation_buffer_counter_count(
+                    routed_rows=max_recv_rows, num_groups=num_local_experts
+                )
+                routing = dist_dispatch_routing(
+                    tokens=x_TD,
+                    expert_ids=topk_expert_ids_TK,
+                    num_experts=config.num_experts,
+                    group=context.group,
+                    comm_buffer=buffers,
+                    generate_bwd_gather_ptrs=not scratch_only,
+                    use_low_latency=config.inference,
+                    max_num_recv_tokens=context.memory_plan.total_scratch_capacity_rows,
+                    counter_workspaces=(
+                        dispatch_counter_storage[:num_touched_counters],
+                        combine_counter_storage[:num_touched_counters],
+                    ),
+                )
+
+                num_recv_rows_1 = routing.num_tokens_per_rank[
+                    local_rank : local_rank + 1
+                ]
+                # Only backward keeps the count past this call.
+                if save_for_backward:
+                    num_recv_rows_1 = num_recv_rows_1.clone()
+            else:
+                routing, route_offsets_E1, num_recv_rows_1, forward_placement = (
+                    expert_routes
+                )
         model_config = _model_config(
             config,
             ep_size=dist.get_world_size(context.group),
@@ -2139,36 +2260,62 @@ class _Bf16Autograd(torch.autograd.Function):
         # offsets; kernels write intermediates directly into activation-buffer storage.
         _initialize_fake_peer_scatter_output(buffers.combine)
         with record_function("dist_moe_forward"):
-            # The outer operation owns input publication and peer barriers.
-            # Actual row counts stay on-device; this estimate only selects a
-            # launch configuration and never truncates the routed rows.
-            dist_grouped_gemm_fprop_dispatch(
-                x=x_TD,
-                w=w13_EFD,
-                num_tokens_per_local_expert=routing.num_tokens_per_local_experts,
-                gather_ptrs=routing.fwd_gather_ptrs,
-                num_out_tokens=None,
-                symm_mem_buffer=buffers.dispatch,
-                topk=context.top_k,
-                num_sms=config.num_sms,
-                activation_buffer=activation_buffer.buffer,
-                y=forward_plan.h1_offset,
-                x_gathered=forward_plan.x_gathered_offset,
-                config=fprop_config,
-                estimate_recv_num_tokens=estimated_num_recv_rows,
-                swiglu_h2=forward_plan.h2_offset if dispatch_writes_h2 else None,
-                interleaved_fc13=interleaved_fc13,
-                swiglu_clamped=config.activation == "swiglu_clamped",
-                swiglu_alpha=config.swiglu_alpha,
-                swiglu_limit=config.swiglu_limit,
-                precleared_counter_storage=dispatch_counter_storage,
-                block_major_weights=block_major_weights,
-            )
-            # Clip observation, block-major W13 without interleave and
-            # unsupported explicit presets retain the standalone activation. The
-            # native epilogue does not implement SiTU-GLU. Eligible dispatch
-            # emits H2, and H1 unless W13 is interleaved.
-            if not dispatch_writes_h2:
+            if config.backend == "helion":
+                from ._helion.bf16_training import TrainingExperts
+
+                experts = TrainingExperts(
+                    config,
+                    activation_buffer.buffer,
+                    routing.num_tokens_per_local_experts,
+                    num_recv_rows_1,
+                    routing.fwd_gather_ptrs.numel(),
+                    forward_offsets_E1=route_offsets_E1
+                    if expert_routes is not None
+                    else None,
+                    packed_rows=expert_routes is not None and forward_placement is None,
+                )
+                experts.forward(
+                    w13_EFD,
+                    w2_EDF,
+                    routing.fwd_gather_ptrs,
+                    routing.scatter_ptrs,
+                    forward_plan,
+                    context._helion_activation_address_1,
+                    forward_placement,
+                    buffers.combine,
+                )
+                # Helion already computed H2. The split gate also records clip statistics.
+                needs_gate = options.swiglu_clip_stats_out_3 is not None
+            else:
+                # The outer operation owns input publication and peer barriers.
+                # Actual row counts stay on-device; this estimate only selects a
+                # launch configuration and never truncates the routed rows.
+                dist_grouped_gemm_fprop_dispatch(
+                    x=x_TD,
+                    w=w13_EFD,
+                    num_tokens_per_local_expert=routing.num_tokens_per_local_experts,
+                    gather_ptrs=routing.fwd_gather_ptrs,
+                    num_out_tokens=None,
+                    symm_mem_buffer=buffers.dispatch,
+                    topk=context.top_k,
+                    num_sms=config.num_sms,
+                    activation_buffer=activation_buffer.buffer,
+                    y=forward_plan.h1_offset,
+                    x_gathered=forward_plan.x_gathered_offset,
+                    config=fprop_config,
+                    estimate_recv_num_tokens=estimated_num_recv_rows,
+                    swiglu_h2=forward_plan.h2_offset if dispatch_writes_h2 else None,
+                    interleaved_fc13=interleaved_fc13,
+                    swiglu_clamped=config.activation == "swiglu_clamped",
+                    swiglu_alpha=config.swiglu_alpha,
+                    swiglu_limit=config.swiglu_limit,
+                    precleared_counter_storage=dispatch_counter_storage,
+                    block_major_weights=block_major_weights,
+                )
+                # Keep the split activation for clip statistics, SiTU and
+                # native layouts or presets without a fused epilogue.
+                needs_gate = not dispatch_writes_h2
+            if needs_gate:
                 swiglu_fwd(
                     x=forward_plan.h1_offset,
                     z=forward_plan.h2_offset,
@@ -2186,19 +2333,22 @@ class _Bf16Autograd(torch.autograd.Function):
                     clip_limit=options.swiglu_clip_limit,
                     max_rows=max_recv_rows,
                 )
-            h3_MD = dist_grouped_gemm_fprop_combine(
-                x=forward_plan.h2_offset,
-                w=w2_EDF,
-                num_tokens_per_local_expert=routing.num_tokens_per_local_experts,
-                scatter_ptrs=routing.scatter_ptrs,
-                symm_mem_buffer=buffers.combine,
-                num_sms=config.num_sms,
-                activation_buffer=activation_buffer.buffer,
-                config=combine_config,
-                estimate_recv_num_tokens=estimated_num_recv_rows,
-                precleared_counter_storage=combine_counter_storage,
-                block_major_weights=block_major_weights,
-            )
+            if config.backend == "helion":
+                h3_MD = buffers.combine.local()
+            else:
+                h3_MD = dist_grouped_gemm_fprop_combine(
+                    x=forward_plan.h2_offset,
+                    w=w2_EDF,
+                    num_tokens_per_local_expert=routing.num_tokens_per_local_experts,
+                    scatter_ptrs=routing.scatter_ptrs,
+                    symm_mem_buffer=buffers.combine,
+                    num_sms=config.num_sms,
+                    activation_buffer=activation_buffer.buffer,
+                    config=combine_config,
+                    estimate_recv_num_tokens=estimated_num_recv_rows,
+                    precleared_counter_storage=combine_counter_storage,
+                    block_major_weights=block_major_weights,
+                )
             h3_MD = h3_MD.view(-1, context.hidden_dim)[
                 : num_local_input_tokens * context.top_k
             ]
@@ -2279,13 +2429,16 @@ class _Bf16Autograd(torch.autograd.Function):
             Gradients matching every ``forward`` argument.
         """
         (grad_output_TD,) = grad_outputs
-        return _Bf16Autograd._backward_impl(ctx, grad_output_TD)
+        return _Bf16Autograd._backward_impl(
+            ctx, grad_output_TD, weight_grads_required=ctx.needs_input_grad[3:5]
+        )
 
     @staticmethod
     def _backward_impl(  # noqa: C901 -- preserve the backward scratch and gradient ordering
         ctx: Any,
         grad_output_TD: torch.Tensor,
         *,
+        weight_grads_required: tuple[bool, bool] = (True, True),
         wgrad_destinations: tuple[_WgradDestination, _WgradDestination] | None = None,
         wgrad_output_dtype: torch.dtype | None = None,
     ) -> tuple[Any, ...]:
@@ -2294,6 +2447,7 @@ class _Bf16Autograd(torch.autograd.Function):
         Args:
             ctx: Autograd context populated by ``forward``.
             grad_output_TD: Gradient of the local MoE output.
+            weight_grads_required: Whether autograd consumes each source gradient.
             wgrad_destinations: Optional prevalidated W13/W2 destinations.
             wgrad_output_dtype: Optional resolved WGRAD kernel output dtype.
 
@@ -2423,8 +2577,7 @@ class _Bf16Autograd(torch.autograd.Function):
         # so its activation kernel runs even when H1 was saved.
         _initialize_fake_peer_scatter_output(buffers.combine)
         with record_function("dist_moe_recompute"):
-            dispatch_local_TD = buffers.dispatch.hdl.get_buffer(
-                buffers.dispatch.hdl.rank,
+            dispatch_local_TD = buffers.dispatch.local(
                 (num_local_input_tokens, context.hidden_dim),
                 torch.bfloat16,
             )
@@ -2435,50 +2588,94 @@ class _Bf16Autograd(torch.autograd.Function):
                 condition=need_recompute,
             )
             _ep_barrier(buffers.dispatch, conditional_execution=need_recompute)
-            dist_grouped_gemm_fprop_dispatch(
-                x=x_offset,
-                w=w13_EFD,
-                num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
-                gather_ptrs=dispatch_fwd_gather_ptrs_M,
-                num_out_tokens=None,
-                symm_mem_buffer=buffers.dispatch,
-                topk=context.top_k,
-                num_sms=config.num_sms,
-                activation_buffer=activation_buffer.buffer,
-                y=backward_plan.h1_offset,
-                x_gathered=backward_plan.x_gathered_offset,
-                conditional_execution=need_recompute,
-                config=fprop_config,
-                estimate_recv_num_tokens=estimated_num_recv_rows,
-            )
-            # H2 is always transient scratch, even when H1 was saved. Rebuild
-            # it unconditionally before W2 WGRAD, matching the internal order.
-            swiglu_fwd(
-                x=backward_plan.h1_offset,
-                z=backward_plan.h2_offset,
-                clamped=config.activation == "swiglu_clamped",
-                alpha=config.swiglu_alpha,
-                limit=config.swiglu_limit,
-                situ_glu=config.activation == "situ_glu",
-                situ_glu_gate_beta=config.situ_glu_gate_beta,
-                situ_glu_up_beta=config.situ_glu_up_beta,
-                activation_buffer=activation_buffer.buffer,
-                num_recv_tokens=num_recv_rows_1,
-                feature_dim=w2_EDF.shape[2],
-                dtype=w2_EDF.dtype,
-            )
-            h3_saved_MD = dist_grouped_gemm_fprop_combine(
-                x=backward_plan.h2_offset,
-                w=w2_EDF,
-                num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
-                scatter_ptrs=combine_scatter_ptrs_M,
-                symm_mem_buffer=buffers.combine,
-                num_sms=config.num_sms,
-                activation_buffer=activation_buffer.buffer,
-                conditional_execution=need_recompute,
-                config=combine_config,
-                estimate_recv_num_tokens=estimated_num_recv_rows,
-            )
+            experts = None
+            renew_h2_at_gradient = False
+            if config.backend == "helion":
+                from ._helion import conditional_replay
+                from ._helion.bf16 import aligned_weight
+                from ._helion.bf16_training import TrainingExperts, uses_packed_routes
+
+                w13_EFD, w2_EDF = aligned_weight(w13_EFD), aligned_weight(w2_EDF)
+                experts = TrainingExperts(
+                    config,
+                    activation_buffer.buffer,
+                    num_recv_rows_per_local_expert_E,
+                    num_recv_rows_1,
+                    dispatch_fwd_gather_ptrs_M.numel(),
+                    need_recompute,
+                    packed_rows=uses_packed_routes(
+                        context.group.size(),
+                        num_local_input_tokens * context.top_k,
+                        w13_EFD.size(0),
+                    ),
+                )
+                # The gradient gate may renew H2 beside its private dH1. Both
+                # WGRADs must accept private rows because a native dH1 overlaps H2.
+                can_defer_gate = (
+                    experts.gather_in_projection
+                    and wgrad_destinations is None
+                    and wgrad_output_dtype == torch.bfloat16
+                    and options.wgrad_postprocess_fn is None
+                    and experts.supports_weight_gradient(w2_EDF, False)
+                    and experts.supports_weight_gradient(w13_EFD, False)
+                )
+                with conditional_replay(
+                    need_recompute if can_defer_gate else None
+                ) as renew_h2_at_gradient:
+                    experts.forward(
+                        w13_EFD,
+                        w2_EDF,
+                        dispatch_fwd_gather_ptrs_M,
+                        combine_scatter_ptrs_M,
+                        backward_plan,
+                        renew_h2_at_gradient=renew_h2_at_gradient,
+                    )
+                h3_saved_MD = buffers.combine.local()
+            else:
+                dist_grouped_gemm_fprop_dispatch(
+                    x=x_offset,
+                    w=w13_EFD,
+                    num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
+                    gather_ptrs=dispatch_fwd_gather_ptrs_M,
+                    num_out_tokens=None,
+                    symm_mem_buffer=buffers.dispatch,
+                    topk=context.top_k,
+                    num_sms=config.num_sms,
+                    activation_buffer=activation_buffer.buffer,
+                    y=backward_plan.h1_offset,
+                    x_gathered=backward_plan.x_gathered_offset,
+                    conditional_execution=need_recompute,
+                    config=fprop_config,
+                    estimate_recv_num_tokens=estimated_num_recv_rows,
+                )
+                # H2 is always transient scratch, even when H1 was saved. Rebuild
+                # it unconditionally before W2 WGRAD, matching the internal order.
+                swiglu_fwd(
+                    x=backward_plan.h1_offset,
+                    z=backward_plan.h2_offset,
+                    clamped=config.activation == "swiglu_clamped",
+                    alpha=config.swiglu_alpha,
+                    limit=config.swiglu_limit,
+                    situ_glu=config.activation == "situ_glu",
+                    situ_glu_gate_beta=config.situ_glu_gate_beta,
+                    situ_glu_up_beta=config.situ_glu_up_beta,
+                    activation_buffer=activation_buffer.buffer,
+                    num_recv_tokens=num_recv_rows_1,
+                    feature_dim=w2_EDF.shape[2],
+                    dtype=w2_EDF.dtype,
+                )
+                h3_saved_MD = dist_grouped_gemm_fprop_combine(
+                    x=backward_plan.h2_offset,
+                    w=w2_EDF,
+                    num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
+                    scatter_ptrs=combine_scatter_ptrs_M,
+                    symm_mem_buffer=buffers.combine,
+                    num_sms=config.num_sms,
+                    activation_buffer=activation_buffer.buffer,
+                    conditional_execution=need_recompute,
+                    config=combine_config,
+                    estimate_recv_num_tokens=estimated_num_recv_rows,
+                )
             h3_saved_MD = h3_saved_MD.view(-1, context.hidden_dim)[
                 : num_local_input_tokens * context.top_k
             ]
@@ -2503,19 +2700,14 @@ class _Bf16Autograd(torch.autograd.Function):
                 topk_scores_TK,
                 postprocess_output_dtype=ctx.postprocess_output_dtype,
                 context=postprocess_context,
-                publish_view=lambda shape, dtype: buffers.combine.hdl.get_buffer(
-                    buffers.combine.hdl.rank,
-                    shape,
-                    dtype,
-                ),
+                publish_view=buffers.combine.local,
                 x_buffer=activation_buffer.buffer,
                 x_buffer_offset=h3_offset,
                 x_buffer_condition=need_recompute,
             )
         )
         if not grad_h3_is_published:
-            buffers.combine.hdl.get_buffer(
-                buffers.combine.hdl.rank,
+            buffers.combine.local(
                 grad_h3_MD.shape,
                 grad_h3_MD.dtype,
             ).copy_(grad_h3_MD)
@@ -2524,19 +2716,20 @@ class _Bf16Autograd(torch.autograd.Function):
         # 5. Compute W2 then W13 gradients in dependency order. Optional
         # destinations let the kernels write directly into framework storage.
         with record_function("dist_moe_backward"):
-            dist_grouped_gemm_dgrad_dispatch(
-                dy=grad_h3_MD,
-                w=w2_EDF,
-                num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
-                gather_ptrs=combine_scatter_ptrs_M,
-                num_out_tokens=None,
-                symm_mem_buffer=buffers.combine,
-                num_sms=config.num_sms,
-                activation_buffer=activation_buffer.buffer,
-                dx=backward_plan.grad_h2_offset,
-                dy_gathered=backward_plan.grad_h3_gathered_offset,
-                config=fprop_config,
-            )
+            if experts is None:
+                dist_grouped_gemm_dgrad_dispatch(
+                    dy=grad_h3_MD,
+                    w=w2_EDF,
+                    num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
+                    gather_ptrs=combine_scatter_ptrs_M,
+                    num_out_tokens=None,
+                    symm_mem_buffer=buffers.combine,
+                    num_sms=config.num_sms,
+                    activation_buffer=activation_buffer.buffer,
+                    dx=backward_plan.grad_h2_offset,
+                    dy_gathered=backward_plan.grad_h3_gathered_offset,
+                    config=fprop_config,
+                )
 
             if wgrad_destinations is None:
                 grad_w2_output_EDF = torch.empty(
@@ -2554,19 +2747,36 @@ class _Bf16Autograd(torch.autograd.Function):
                         device=w2_EDF.device,
                     )
                 w2_output_accum = wgrad_destinations[1].accumulate
-            grad_w2_EDF = grouped_gemm_wgrad(
-                dy=backward_plan.grad_h3_gathered_offset,
-                x=backward_plan.h2_offset,
-                split_sizes=num_recv_rows_per_local_expert_E,
-                activation_buffer=activation_buffer.buffer,
-                hidden_dim_dy=w2_EDF.shape[1],
-                hidden_dim_x=w2_EDF.shape[2],
-                dtype=w2_EDF.dtype,
-                output_accum=w2_output_accum,
-                wgrad=grad_w2_output_EDF,
-                num_sms=config.num_sms,
-                config=wgrad_config,
+            private_w2_grad = experts is not None and experts.supports_weight_gradient(
+                grad_w2_output_EDF, w2_output_accum
             )
+            if experts is not None:
+                grad_h3_gathered_MD, grad_h2_MF = experts.w2_dgrad(
+                    w2_EDF,
+                    combine_scatter_ptrs_M,
+                    backward_plan,
+                    publish_rows=not private_w2_grad,
+                )
+            if private_w2_grad:
+                if not renew_h2_at_gradient:
+                    experts.weight_gradient(
+                        grad_h3_gathered_MD, backward_plan.h2_offset, grad_w2_output_EDF
+                    )
+                grad_w2_EDF = grad_w2_output_EDF
+            else:
+                grad_w2_EDF = grouped_gemm_wgrad(
+                    dy=backward_plan.grad_h3_gathered_offset,
+                    x=backward_plan.h2_offset,
+                    split_sizes=num_recv_rows_per_local_expert_E,
+                    activation_buffer=activation_buffer.buffer,
+                    hidden_dim_dy=w2_EDF.shape[1],
+                    hidden_dim_x=w2_EDF.shape[2],
+                    dtype=w2_EDF.dtype,
+                    output_accum=w2_output_accum,
+                    wgrad=grad_w2_output_EDF,
+                    num_sms=config.num_sms,
+                    config=wgrad_config,
+                )
             grad_w2_EDF = _postprocess_wgrad(
                 options.wgrad_postprocess_fn,
                 "w2",
@@ -2575,7 +2785,7 @@ class _Bf16Autograd(torch.autograd.Function):
             _initialize_fake_peer_scatter_output(buffers.dispatch)
             # W2 WGRAD has consumed H2 before its scratch may be reused for
             # grad_H1. Fusion writes grad_H1 into that same planned destination.
-            if (
+            if experts is None and (
                 config.activation in ("swiglu", "swiglu_clamped")
                 and w2_EDF.shape[2] % native_swiglu_bwd_col_multiple() == 0
             ):
@@ -2595,7 +2805,7 @@ class _Bf16Autograd(torch.autograd.Function):
                     swiglu_alpha=config.swiglu_alpha,
                     swiglu_limit=config.swiglu_limit,
                 )
-            else:
+            elif experts is None:
                 swiglu_bwd(
                     dz=backward_plan.grad_h2_offset,
                     x=backward_plan.h1_offset,
@@ -2621,10 +2831,6 @@ class _Bf16Autograd(torch.autograd.Function):
                     activation_buffer=activation_buffer.buffer,
                     config=fprop_config,
                 )
-            grad_x_TKD = grad_x_TKD.view(-1, context.hidden_dim)[
-                : num_local_input_tokens * context.top_k
-            ].view(num_local_input_tokens, context.top_k, context.hidden_dim)
-
             if wgrad_destinations is None:
                 grad_w13_output_EFD = torch.empty(
                     w13_EFD.shape,
@@ -2641,19 +2847,56 @@ class _Bf16Autograd(torch.autograd.Function):
                         device=w13_EFD.device,
                     )
                 w13_output_accum = wgrad_destinations[0].accumulate
-            grad_w13_EFD = grouped_gemm_wgrad(
-                dy=backward_plan.grad_h1_offset,
-                x=backward_plan.x_gathered_offset,
-                split_sizes=num_recv_rows_per_local_expert_E,
-                activation_buffer=activation_buffer.buffer,
-                hidden_dim_dy=w13_EFD.shape[1],
-                hidden_dim_x=w13_EFD.shape[2],
-                dtype=w13_EFD.dtype,
-                output_accum=w13_output_accum,
-                wgrad=grad_w13_output_EFD,
-                num_sms=config.num_sms,
-                config=wgrad_config,
+            private_w13_grad = experts is not None and experts.supports_weight_gradient(
+                grad_w13_output_EFD, w13_output_accum
             )
+            if experts is not None:
+                from ._helion.bf16_routing import placement_from_saved_scatter
+
+                placement = placement_from_saved_scatter(
+                    context,
+                    combine_scatter_ptrs_M,
+                    experts.offsets_E1,
+                    num_local_input_tokens * context.top_k,
+                )
+                grad_h1_M2F = experts.w13_dgrad(
+                    w13_EFD,
+                    grad_h2_MF,
+                    dispatch_bwd_gather_ptrs_M,
+                    backward_plan,
+                    publish_gradients=not private_w13_grad,
+                    renew_h2=renew_h2_at_gradient,
+                    placement=placement,
+                    destination=buffers.dispatch,
+                )
+                grad_x_TKD = buffers.dispatch.local()
+            grad_x_TKD = grad_x_TKD.view(-1, context.hidden_dim)[
+                : num_local_input_tokens * context.top_k
+            ].view(num_local_input_tokens, context.top_k, context.hidden_dim)
+
+            if renew_h2_at_gradient:
+                experts.weight_gradient(
+                    grad_h3_gathered_MD, backward_plan.h2_offset, grad_w2_output_EDF
+                )
+            if private_w13_grad:
+                experts.weight_gradient(
+                    grad_h1_M2F, backward_plan.x_gathered_offset, grad_w13_output_EFD
+                )
+                grad_w13_EFD = grad_w13_output_EFD
+            else:
+                grad_w13_EFD = grouped_gemm_wgrad(
+                    dy=backward_plan.grad_h1_offset,
+                    x=backward_plan.x_gathered_offset,
+                    split_sizes=num_recv_rows_per_local_expert_E,
+                    activation_buffer=activation_buffer.buffer,
+                    hidden_dim_dy=w13_EFD.shape[1],
+                    hidden_dim_x=w13_EFD.shape[2],
+                    dtype=w13_EFD.dtype,
+                    output_accum=w13_output_accum,
+                    wgrad=grad_w13_output_EFD,
+                    num_sms=config.num_sms,
+                    config=wgrad_config,
+                )
             grad_w13_EFD = _postprocess_wgrad(
                 options.wgrad_postprocess_fn,
                 "w13",
@@ -2671,20 +2914,27 @@ class _Bf16Autograd(torch.autograd.Function):
             grad_x_TKD,
             expert_ids=topk_expert_ids_TK,
         )
+        compact_sources = getattr(ctx, "compact_wgrad_sources", ())
         external_wgrad_destination = options.wgrad_destination_fn is not None
         return (
             grad_x_TD,
             None,  # topk_expert_ids_TK
             grad_topk_scores_TK,
-            (
-                None
-                if external_wgrad_destination or grad_w13_EFD is None
-                else grad_w13_EFD.view(ctx.w13_input_shape)
+            _source_wgrad(
+                "w13",
+                grad_w13_EFD,
+                ctx.w13_input_shape,
+                compact_sources=compact_sources,
+                return_to_source=weight_grads_required[0]
+                and not external_wgrad_destination,
             ),
-            (
-                None
-                if external_wgrad_destination or grad_w2_EDF is None
-                else grad_w2_EDF.view(ctx.w2_input_shape)
+            _source_wgrad(
+                "w2",
+                grad_w2_EDF,
+                ctx.w2_input_shape,
+                compact_sources=compact_sources,
+                return_to_source=weight_grads_required[1]
+                and not external_wgrad_destination,
             ),
             None,  # activation_storage
             None,  # activation_slot_id_1
@@ -3136,8 +3386,9 @@ def _fake_registered_bf16_forward(
     from dist_moe._routing_metadata import _routing_ptrs_capacity
 
     context = _get_context(context_id)
-    num_local_experts = w13_EFD.shape[0]
-    world_size = context.config.num_experts // num_local_experts
+    # A flattened W13 has one row per output channel, not per expert.
+    world_size = context.group.size()
+    num_local_experts = context.config.num_experts // world_size
     if context.memory_plan is None:
         raise RuntimeError(f"BF16 context {context_id} has no memory plan")
     # Same arguments as the real forward's `dist_dispatch_routing` call.
@@ -4056,13 +4307,17 @@ def routed_experts(  # noqa: C901
     options = _resolve_execution_options(options)
     clip_stats_out_3 = options.swiglu_clip_stats_out_3
     if clip_stats_out_3 is not None:
+        if context.config.backend == "helion" and context.config.inference:
+            raise ValueError(
+                "the Helion inference gate does not collect clip statistics"
+            )
         if clip_stats_out_3.device != x_TD.device:
             raise ValueError(
                 "swiglu_clip_stats_out_3 must be on the Dist-MoE input device"
             )
         if context.config.block_scaled is not None:
             raise ValueError("SwiGLU clip statistics are supported only by BF16")
-    _validate_routing_shape(
+    _validate_routing_inputs(
         x_TD,
         topk_expert_ids_TK,
         topk_scores_TK,
@@ -4072,6 +4327,8 @@ def routed_experts(  # noqa: C901
         w2_weight, PreparedBf16Weight
     )
     if block_major_weights:
+        if context.config.backend == "helion":
+            raise ValueError("Helion BF16 experts require row-major expert weights")
         if not (
             isinstance(w13_weight, PreparedBf16Weight)
             and isinstance(w2_weight, PreparedBf16Weight)
@@ -4131,26 +4388,30 @@ def routed_experts(  # noqa: C901
             )
         assert isinstance(w13_weight, PreparedWeight)
         assert isinstance(w2_weight, PreparedWeight)
+        w13_weight._validate_device(x_TD.device)
+        w2_weight._validate_device(x_TD.device)
+        expected_format = context.config.block_scaled.format
+        if w13_weight.format != expected_format or w2_weight.format != expected_format:
+            raise ValueError("prepared weight format does not match the context")
         w13_EFD, w2_EDF = _reshape_weights(
             w13_weight.source,
             w2_weight.source,
             context,
         )
+        _validate_weight_dimensions(w13_EFD, w2_EDF, context)
         logical_w13_weight = logical_w2_weight = None
     else:
         assert isinstance(w13_weight, torch.Tensor)
         assert isinstance(w2_weight, torch.Tensor)
         logical_w13_weight, logical_w2_weight = w13_weight, w2_weight
-        w13_EFD, w2_EDF = _reshape_weights(w13_weight, w2_weight, context)
+        if options.weights_preprocess_fn is None:
+            w13_EFD, w2_EDF = _reshape_weights(w13_weight, w2_weight, context)
+        else:
+            # The callback supplies the compute layouts. Here we only need
+            # the compact source tensors' autograd ownership.
+            w13_EFD, w2_EDF = w13_weight, w2_weight
     if options.weights_preprocess_fn is None and not prepared:
-        _validate_inputs(
-            x_TD,
-            topk_expert_ids_TK,
-            topk_scores_TK,
-            w13_EFD,
-            w2_EDF,
-            context,
-        )
+        _validate_compute_weights(w13_EFD, w2_EDF, context, x_TD.device)
     postprocess = options.experts_output_postprocess
     rmsnorm_weight_D = (
         postprocess.weight if isinstance(postprocess, RMSNormPostprocess) else None
@@ -4473,9 +4734,9 @@ def prepare_block_scaled_weight(
         fuse_swiglu: Prepare W13 for fused inference SwiGLU by interleaving
             quantized gate/up rows and their scales in groups of eight.
             Requires ``inference=True``, ``config.pipeline="mega"`` and W13
-            shape ``[E, 2F, D]``. Do not enable this for W2. The logical source
-            weight remains unchanged; the result cannot be used for training
-            backward or the staged pipeline.
+            shape ``[E, 2F, D]``. Prepare only W13 in this layout. Native
+            executes the prepared operand with Mega inference. Helion accepts
+            it in both Mega and staged inference.
         weight_block_size: Optional MXFP8 inference quantization grain:
             ``"1x32"`` shares a scale across 32 columns of one row;
             ``"32x32"`` shares a scale across a canonical 32x32 weight tile,
