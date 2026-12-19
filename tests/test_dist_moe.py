@@ -51,6 +51,7 @@ from dist_moe._execution import (
     _resolve_parameter_grad,
     _resolve_parameter_grad_destinations,
     _resolve_wgrad_destination,
+    _resolve_wgrad_destinations,
     _resolve_wgrad_dtype,
     _weak_parameter_ref,
 )
@@ -109,19 +110,19 @@ def _kernel_calls(launches: mock.Mock, name: str) -> list[Any]:
     ]
 
 
-def _requires_helion(gpus: int = 1):
+def _requires_helion(gpus: int = 1, *, block_scaled: bool = False):
     """Skip before launching workers if the requested hardware or optional provider is absent."""
     return unittest.skipUnless(
-        _has_helion_dist_moe(gpus),
+        _has_helion_dist_moe(gpus, block_scaled=block_scaled),
         "requires dist-moe[helion] and supported GPUs",
     )
 
 
-def _has_helion_dist_moe(gpus: int = 1) -> bool:
-    """Check the optional BF16 provider and each device before spawning workers."""
+def _has_helion_dist_moe(gpus: int = 1, *, block_scaled: bool = False) -> bool:
+    """Check the optional provider and each supported device before spawning workers."""
+    supported = ((10, 3),) if block_scaled else ((10, 0), (10, 3))
     if torch.cuda.device_count() < gpus or any(
-        torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3))
-        for rank in range(gpus)
+        torch.cuda.get_device_capability(rank) not in supported for rank in range(gpus)
     ):
         return False
     spec = importlib.util.find_spec("helion")
@@ -678,6 +679,84 @@ class DistMoeConfigTest(unittest.TestCase):
                 ),
                 2,
             )
+
+    def test_mxfp8_gate_setup_requires_a_reachable_checked_route(self) -> None:
+        """Check the routing classifier and minimum one-expert capacity."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion import blockscaled
+
+        supported = blockscaled.may_use_checked_mxfp8_gate
+        self.assertTrue(supported(2, 8, 2, 4, 256, 512))
+        self.assertTrue(supported(2, 128, 2, 4, 3584, 1024))
+        self.assertFalse(supported(2, 1024, 2, 4, 3584, 4096))
+        self.assertFalse(supported(2, 8, 2, 6, 256, 1024))
+        self.assertTrue(supported(2, 8, 2, 4, 256, 128))
+        self.assertFalse(supported(2, 8, 2, 4, 256, 0))
+        self.assertFalse(supported(2, 8, 2, 4, 96, 512))
+
+    def test_helion_situ_tables_use_float_coefficients(self) -> None:
+        """Integer betas must reach the table fill as floats for preset lookup, even when numerically equal."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion import mxfp8
+
+        config = _small_config(
+            block_scaled=dist_moe.BlockScaledConfig(),
+            backend="helion",
+            inference=True,
+            activation="situ_glu",
+            situ_glu_gate_beta=4,
+            situ_glu_up_beta=25,
+        )
+        with (
+            mock.patch.object(mxfp8, "launch") as fill,
+            mock.patch.object(torch.cuda, "current_stream"),
+        ):
+            mxfp8.prepare_factors(config, torch.device("meta"), 2, 256, real_peers=True)
+        fill.assert_called_once()
+        betas = fill.call_args.args[-2:]
+        self.assertEqual(betas, (4.0, 25.0))
+        self.assertTrue(all(isinstance(beta, float) for beta in betas))
+
+    def test_gathered_mxfp8_uses_the_provider_with_its_companion_fallback(self) -> None:
+        """The gathered projection passes its companion kernel to the provider without allocating GPU slabs."""
+        from types import SimpleNamespace
+
+        pytest.importorskip("helion.dist_moe")
+        from helion.dist_moe.kernels import run_kernel
+        from dist_moe._helion import mxfp8
+
+        tensor = torch.empty((2, 128, 128), device="meta")
+        weight = SimpleNamespace(w_q_fprop=tensor, w_scale_fprop=tensor)
+        routes = SimpleNamespace(
+            packed_input=None,
+            route_codes=tensor[:, :, 0],
+            fwd_gather_ptrs=tensor,
+            expert_offsets=tensor,
+            atom_rows=tensor,
+            inverse_owners=tensor,
+        )
+        dest = torch.empty((16384, 128), device="meta")
+        assert mxfp8.launch is run_kernel
+        companion = []
+
+        def launch(kernel, *operands):
+            """Observe the grouped kernel passed to the shared provider."""
+            if kernel.fn is mxfp8.helion_mxfp8_gathered._mxfp8_gathered_gated_rows:
+                companion.append(kernel.configs[0].cross_loop_pipeline)
+                return tensor, tensor
+
+        with mock.patch.object(mxfp8, "launch", side_effect=launch):
+            mxfp8.experts(
+                weight,
+                weight,
+                routes,
+                dest,
+                dest,
+                (False, 1.702, 7.0, False, 4.0, 25.0),
+                interleaved_fc13=True,
+                factors=None,
+            )
+        assert companion == ["companion"]
 
     def test_situ_glu_defaults_match_public_fields(self) -> None:
         """Gate and up defaults match the public SiTU-GLU configuration fields."""
@@ -1627,6 +1706,38 @@ class DistMoeConfigTest(unittest.TestCase):
                         inference=inference,
                     )
 
+    def test_prepared_weights_check_the_operand_device_before_use(self) -> None:
+        """Refill and dispatch must reject remote weights before a copy or kernel launch."""
+        with FakeTensorMode():
+            policy = dist_moe.BlockScaledConfig()
+            x_TD = torch.empty(1, 256, dtype=torch.bfloat16, device="cuda:0")
+            ids_TK = torch.empty(1, 2, dtype=torch.int64, device=x_TD.device)
+            scores_TK = torch.empty(1, 2, device=x_TD.device)
+            w13_EFD = x_TD.new_empty((2, 512, 256))
+            w2_EDF = x_TD.new_empty((2, 256, 256))
+            prepare = partial(dist_moe.prepare_block_scaled_weight, config=policy)
+            w13 = prepare(w13_EFD)
+            w2 = prepare(w2_EDF)
+            foreign = prepare(w13_EFD.to("cuda:1"))._with_source(w13_EFD)
+            with self.assertRaisesRegex(ValueError, "cuda:0, got cuda:1"):
+                prepare(w13_EFD, out=foreign)
+
+            ctx = mock.Mock(hidden_dim=256, top_k=2, max_num_local_input_tokens=1)
+            ctx.buffers.routing.buffer_ptrs_tensor = ids_TK
+            with self.assertRaisesRegex(ValueError, "cuda:0, got cuda:1"):
+                dist_moe.routed_experts(x_TD, ids_TK, scores_TK, foreign, w2, ctx)
+            # A restored scale can be misplaced even when both data tensors are local.
+            mixed = dist_moe.PreparedWeight._create(
+                source=w2_EDF,
+                format=policy.format,
+                fprop_data=w2.fprop_data,
+                fprop_scale=w2.fprop_scale.to("cuda:1"),
+                dgrad_data=w2.dgrad_data,
+                dgrad_scale=w2.dgrad_scale,
+            )
+            with self.assertRaisesRegex(ValueError, "cuda:0, got cuda:1"):
+                dist_moe.routed_experts(x_TD, ids_TK, scores_TK, w13, mixed, ctx)
+
     def test_nvfp4_weight_preparation_rejects_odd_columns(self) -> None:
         """Reject an unpaired NVFP4 column before packed preparation loses it."""
         with FakeTensorMode():
@@ -1639,7 +1750,7 @@ class DistMoeConfigTest(unittest.TestCase):
                 )
 
     def test_fused_weight_preparation_requires_mega_inference(self) -> None:
-        """Interleaved W13 must not enter training or a staged consumer."""
+        """Preparing G8 W13 requires a Mega inference policy regardless of which inference context later uses it."""
         with FakeTensorMode():
             weight = torch.empty(2, 128, 256, dtype=torch.bfloat16, device="cuda")
             for block_format in (
@@ -1759,6 +1870,76 @@ class DistMoeConfigTest(unittest.TestCase):
                 format=dist_moe.BlockScaledFormat.NVFP4,
                 fast_math=True,
             )
+
+    def test_helion_mega_does_not_reserve_native_operands(self) -> None:
+        """A device-resolved Helion inference plan excludes the private native Mega workspace."""
+        config = _small_config(
+            max_num_local_input_tokens=16,
+            num_activation_slots=0,
+            backend="helion",
+            inference=True,
+            block_scaled=dist_moe.BlockScaledConfig(pipeline="mega"),
+        )
+        plan = dist_moe.plan_memory(config, 2, device=torch.device("cuda", 0))
+        self.assertIsNone(plan.inference_operand_bytes)
+
+    def test_helion_mxfp8_requires_precise_math_in_both_phases(self) -> None:
+        """Reject an approximate gate policy before constructing either precise Helion pipeline."""
+        policy = dist_moe.BlockScaledConfig(format="mxfp8_e4m3", fast_math=True)
+        self.assertIs(policy.format, dist_moe.BlockScaledFormat.MXFP8_E4M3)
+        with self.assertRaisesRegex(ValueError, "only by the MXFP8"):
+            dist_moe.BlockScaledConfig(format="nvfp4", fast_math=True)
+        for inference in (False, True):
+            with self.subTest(inference=inference):
+                with self.assertRaisesRegex(ValueError, "requires fast_math=False"):
+                    _small_config(
+                        backend="helion",
+                        inference=inference,
+                        block_scaled=policy,
+                    )
+                native = _small_config(
+                    backend="native", inference=inference, block_scaled=policy
+                )
+                self.assertTrue(native.block_scaled.fast_math)
+
+    def test_read_only_cow_kernel_inputs_keep_values_and_symbolic_wrappers(
+        self,
+    ) -> None:
+        """Read-only borrows preserve view transforms and leave fake tracing operands symbolic."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        from dist_moe.kernels._tensor_views import (
+            _read_only_kernel_input,
+            _views_overlap,
+        )
+
+        base = torch.arange(12, dtype=torch.int64)
+        cow = base[2:10:2]._lazy_clone()
+        address = cow.const_data_ptr()
+        self.assertTrue(_views_overlap(cow, base))
+        borrowed = _read_only_kernel_input(cow)
+        self.assertEqual(borrowed.data_ptr(), address)
+        self.assertEqual(borrowed.stride(), cow.stride())
+        logical_negative = torch._neg_view(cow)
+        torch.testing.assert_close(
+            _read_only_kernel_input(logical_negative), -base[2:10:2]
+        )
+        self.assertTrue(torch._C._is_cow_tensor(cow))
+        self.assertEqual(cow.const_data_ptr(), address)
+        with FakeTensorMode():
+            fake = torch.empty(8, device="cuda")
+            self.assertIs(_read_only_kernel_input(fake), fake)
+
+    def test_blockscaled_receive_guard_uses_the_padded_topology(self) -> None:
+        """Count only feasible padded rows when each token can select a local expert once."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion.blockscaled import _max_padded_rows
+
+        # Small T has at most one atom per expert. Selecting all four local
+        # experts caps each one at 256 rows, even when aggregate rounding is looser.
+        self.assertEqual(_max_padded_rows(2, 8, 2, 4), 512)
+        self.assertEqual(_max_padded_rows(2, 128, 4, 4), 1024)
+        self.assertEqual(_max_padded_rows(2, 256, 1, 2), 640)
 
     def test_nvfp4_requires_inference_and_aligned_dimensions(self) -> None:
         """Reject NVFP4 training and shapes outside the kernel contract."""
@@ -2030,7 +2211,7 @@ class DistMoeConfigTest(unittest.TestCase):
         )
 
     def test_wgrad_destination_contract(self) -> None:
-        """Validate an integration-owned destination before kernel mutation."""
+        """Validate callback shape and identity and observe W13 before W2 without launching a kernel."""
         weight_EFD = torch.empty(2, 6, 4, dtype=torch.bfloat16)
         output_EFD = torch.empty_like(weight_EFD, dtype=torch.float32)
 
@@ -2054,6 +2235,33 @@ class DistMoeConfigTest(unittest.TestCase):
                 weight_EFD,
                 torch.float32,
             )
+
+        w2_EDF = weight_EFD.new_empty((2, 4, 3))
+        buffers = {
+            "w13": torch.empty_like(weight_EFD),
+            "w2": torch.empty_like(w2_EDF),
+        }
+        requested: list[str] = []
+
+        def supply(
+            name: str, shape: torch.Size, dtype: torch.dtype, device: torch.device
+        ) -> tuple[torch.Tensor, bool]:
+            """Record the requested projection and return its caller-owned tensor."""
+            requested.append(name)
+            return buffers[name], False
+
+        resolved = _resolve_wgrad_destinations(
+            inplace_wgrad_accum=False,
+            parameter_refs=None,
+            destination_fn=supply,
+            w13_EFD=weight_EFD,
+            w2_EDF=w2_EDF,
+            output_dtype=torch.bfloat16,
+        )
+        self.assertEqual(requested, ["w13", "w2"])
+        assert resolved is not None
+        self.assertIs(resolved[0].output, buffers["w13"])
+        self.assertIs(resolved[1].output, buffers["w2"])
 
     def test_wgrad_destination_is_an_exclusive_eager_policy(self) -> None:
         """Reject ambiguous ownership and keep destination callbacks eager."""
@@ -6070,6 +6278,64 @@ class DistMoeKernelTest(unittest.TestCase):
             activation="situ_glu",
             pipeline="mega",
         )
+
+    @_requires_helion(block_scaled=True)
+    @torch.no_grad()
+    def test_helion_mxfp8_eval_and_long_gather(self) -> None:
+        """Compare scratch-only evaluation and gathered G8 with the dense reference.
+
+        The training context uses no saved columns. At 16,384 slots
+        the G8 projection gathers directly from the input. Each path
+        meets MXFP8 tolerances and replays exactly after changing inputs.
+        """
+        from dist_moe._helion import mxfp8, mxfp8_training
+
+        _init_single_rank_nccl()
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        for inference, tokens in ((False, 16), (True, 8192)):
+            with self.subTest(inference=inference):
+                ctx, first, second, w13, w2 = self._create_case(
+                    num_tokens=tokens,
+                    num_experts=2,
+                    inference=inference,
+                    backend="helion",
+                    block_scaled=policy,
+                )
+                # Match the input distribution used for two-rank block-scaled tolerances.
+                first[0].mul_(0.1)
+                second[0].mul_(0.1)
+                up, down = w13, w2
+                module = mxfp8_training
+                kernel = mxfp8_training.kernels.gather_quant_rows
+                if inference:
+                    up = dist_moe.prepare_block_scaled_weight(
+                        w13, policy, inference=True, fuse_swiglu=True
+                    )
+                    down = dist_moe.prepare_block_scaled_weight(
+                        w2, policy, inference=True
+                    )
+                    module, kernel = mxfp8, mxfp8._gathered_w13
+                run = partial(
+                    dist_moe.routed_experts, w13_weight=up, w2_weight=down, context=ctx
+                )
+                with _observe_calls(module, "launch") as calls:
+                    actual_TD = run(*first)
+                self.assertTrue(any(c.args[0] is kernel for c in calls.call_args_list))
+                reference_TD = _reference_moe(*first, w13, w2)
+                rtol, atol, l2, cosine = _blockscaled_tolerance(policy.format, "fwd")
+                torch.testing.assert_close(
+                    actual_TD.float(), reference_TD.float(), rtol=rtol, atol=atol
+                )
+                self.assertLess(_relative_l2(actual_TD, reference_TD), l2)
+                self.assertGreater(_cosine_similarity(actual_TD, reference_TD), cosine)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replay_TD = run(*first)
+                expected_TD = run(*second)
+                _copy_inputs(first, second)
+                graph.replay()
+                torch.testing.assert_close(replay_TD, expected_TD, rtol=0, atol=0)
+                del graph
 
     def test_mxfp8_training_context_no_grad_is_scratch_only(self) -> None:
         """No-grad staged/Mega evaluation leaves training slot state untouched."""
