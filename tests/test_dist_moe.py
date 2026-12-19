@@ -8,13 +8,16 @@
 
 import dataclasses
 import datetime
+import importlib.util
+import os
 import tempfile
 import threading
 import types
 import unittest
 import weakref
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any, Callable, get_args, Literal
 from unittest import mock
 
@@ -99,9 +102,51 @@ from torch.utils.checkpoint import (
 )
 
 
+def _kernel_calls(launches: mock.Mock, name: str) -> list[Any]:
+    """Select launches by the DSL function that received the routed tensors."""
+    return [
+        call for call in launches.call_args_list if call.args[0].fn.__name__ == name
+    ]
+
+
+def _requires_helion(gpus: int = 1):
+    """Skip before launching workers if the requested hardware or optional provider is absent."""
+    return unittest.skipUnless(
+        _has_helion_dist_moe(gpus),
+        "requires dist-moe[helion] and supported GPUs",
+    )
+
+
+def _has_helion_dist_moe(gpus: int = 1) -> bool:
+    """Check the optional BF16 provider and each device before spawning workers."""
+    if torch.cuda.device_count() < gpus or any(
+        torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3))
+        for rank in range(gpus)
+    ):
+        return False
+    spec = importlib.util.find_spec("helion")
+    return spec is not None and any(
+        (Path(root) / "dist_moe" / "__init__.py").is_file()
+        for root in spec.submodule_search_locations or ()
+    )
+
+
 def _observe_calls(obj: Any, name: str) -> AbstractContextManager[mock.Mock]:
     """Record calls while running the original kernel or dispatcher."""
     return mock.patch.object(obj, name, wraps=getattr(obj, name))
+
+
+@torch.no_grad()
+def _copy_inputs(dst: tuple[torch.Tensor, ...], src: tuple[torch.Tensor, ...]) -> None:
+    """Refresh the data, expert IDs and scores at their captured addresses."""
+    for target, value in zip(dst, src, strict=True):
+        target.copy_(value)
+
+
+def _offset_copy(tensor: torch.Tensor, offset: int) -> torch.Tensor:
+    """Copy the input to a contiguous view with a nonzero storage offset."""
+    flat = tensor.new_empty(tensor.numel() + offset)
+    return flat[offset:].view_as(tensor).copy_(tensor)
 
 
 def _init_single_rank_nccl() -> torch.device:
@@ -175,12 +220,23 @@ def _run_two_rank_test(rank: int, test_name: str, rendezvous_file: str) -> None:
         dist.destroy_process_group()
 
 
-def with_comms(test: Callable[..., None]) -> Callable[..., None]:
-    """Run one unittest method in two local NCCL worker processes."""
+def with_comms(
+    test: Callable[..., None], *, conditional_capture: bool = False
+) -> Callable[..., None]:
+    """Run a two-rank test, selecting a compatible allocator before spawn if it exercises CUDA IF."""
 
     @wraps(test)
     def wrapped(self: unittest.TestCase) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        allocator = "backend:native,graph_capture_record_stream_reuse:False"
+        config = (
+            mock.patch.dict(
+                os.environ,
+                {"PYTORCH_ALLOC_CONF": allocator, "PYTORCH_CUDA_ALLOC_CONF": allocator},
+            )
+            if conditional_capture
+            else nullcontext()
+        )
+        with config, tempfile.TemporaryDirectory() as directory:
             torch.multiprocessing.spawn(
                 _run_two_rank_test,
                 args=(test.__name__, f"{directory}/rendezvous"),
@@ -454,6 +510,176 @@ class DistMoeConfigTest(unittest.TestCase):
                 api_impl._reshape_weights(w13.view(64, 8), w2, context)
             with self.assertRaisesRegex(ValueError, "flattened W2"):
                 api_impl._reshape_weights(w13, w2.view(64, 4), context)
+
+    def test_helion_two_route_return_preserves_prefill_and_disabled_pdl(self) -> None:
+        """Check the measured token and column limits and the native math settings."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion import weighted_return
+
+        def selected(tokens, topk, columns, *, offset=0, dtype=torch.bfloat16):
+            """Select on a shaped metadata-only expert return."""
+            storage = torch.empty(
+                tokens * topk * columns + offset, device="meta", dtype=dtype
+            )
+            rows_MD = storage[offset:].view(tokens * topk, columns)
+            scores_TK = torch.empty((tokens, topk), device="meta")
+            return weighted_return.supports_weighted_return_pair(
+                rows_MD, scores_TK, dtype
+            )
+
+        math_knobs = weighted_return.triton.knobs.language
+        with math_knobs.scope(), mock.patch.object(pdl_impl, "_PDL_DISABLED", False):
+            math_knobs.default_fp_fusion = True
+            with pdl_impl.pdl_launches(True):
+                self.assertTrue(selected(128, 2, 4096))
+                with math_knobs.scope():
+                    math_knobs.default_fp_fusion = False
+                    self.assertFalse(selected(128, 2, 4096))
+                self.assertFalse(selected(129, 2, 3584))
+                self.assertFalse(selected(64, 2, 4224))
+                self.assertFalse(selected(16, 1, 256))
+                self.assertFalse(selected(8, 2, 256, offset=1))
+                self.assertFalse(selected(8, 2, 256, dtype=torch.float16))
+            with pdl_impl.pdl_launches(False):
+                self.assertFalse(selected(8, 2, 256))
+
+    def test_helion_bf16_placement_bounds_all_operands(self) -> None:
+        """Automatic indexing declines a placed projection when any operand reaches 2**31 elements."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion import bf16_routing
+
+        context = mock.Mock()
+        context.group.size.return_value = 2
+        context.config.inference = False
+        template = torch.empty(0, device="meta")
+        # Isolate the weight, source rows and destination with legal alignments.
+        cases = (
+            ((64, 16384, 8192, 4096, 8064), (64, 16384, 8192, 4096, 8192)),
+            ((2, 261888, 131072, 256, 8192), (2, 262144, 131072, 256, 8192)),
+            ((2, 512, 262143, 8192, 256), (2, 512, 262144, 8192, 256)),
+        )
+        with mock.patch.object(bf16_routing._placed.settings, "index_dtype", None):
+            for fits, exceeds in cases:
+                for shape, expected in ((fits, True), (exceeds, False)):
+                    experts, capacity, slots, hidden, features = shape
+                    context.config.hidden_dim = hidden
+                    context.config.intermediate_dim = features
+                    with self.subTest(shape=shape):
+                        placement = bf16_routing.make_placement(
+                            context, template, capacity, slots, experts
+                        )
+                        self.assertEqual(placement is not None, expected)
+
+            # W2 fits even on a training context. Only the backward W13
+            # contraction sees a weight with the doubled reduction width.
+            context.config.hidden_dim = 4096
+            context.config.intermediate_dim = 8192
+            self.assertIsNotNone(
+                bf16_routing.make_placement(context, template, 8192, 8192, 32)
+            )
+            scatter_ptrs_M = torch.empty(8192, dtype=torch.int64, device="meta")
+            offsets_E1 = torch.empty(33, dtype=torch.int64, device="meta")
+            self.assertIsNone(
+                bf16_routing.placement_from_saved_scatter(
+                    context, scatter_ptrs_M, offsets_E1, 8192
+                )
+            )
+
+    def test_helion_bf16_gather_bounds_loads_by_expert(self) -> None:
+        """Check that each BF16 gather disables full-allocation input loads.
+
+        Inspect both training configs and all three inference fallbacks.
+        A numerical check misses a read into the next expert because the
+        projection discards results outside the current expert.
+        """
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion.bf16_routing import gather_projection
+
+        for gather in (
+            gather_projection("inference_w13", situ=False, rows=1),
+            gather_projection("inference_w13", situ=True, rows=1),
+            gather_projection("inference_w13", situ=True, rows=2),
+            gather_projection("training_w13"),
+            gather_projection("w2_dgrad"),
+        ):
+            projection = gather.configs[0]["cute_companion_configs"][-1]
+            self.assertFalse(projection["tcgen05_grouped_full_allocation_a"])
+
+    def test_helion_bf16_declared_kernel_bounds(self) -> None:
+        """Check empty and padded row counts and WGRAD selection without allocating a 4 GiB arena."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion.bf16_routing import padded_projection_rows
+        from dist_moe._helion.bf16_routing import supports_gather_projection
+        from dist_moe._helion.bf16_training import TrainingExperts
+
+        self.assertEqual(padded_projection_rows(0), 128)
+        config = _small_config(
+            backend="helion", max_num_local_input_tokens=2, top_k=1, num_experts=2
+        )
+        counts_E = torch.tensor([2, 0], dtype=torch.int32)
+        count_1 = torch.tensor([2], dtype=torch.int32)
+        offsets_E1 = torch.tensor([0, 2, 2], dtype=torch.int64)
+        grad_w2_EDF = torch.empty((2, 256, 256), dtype=torch.bfloat16)
+        singleton_EDF = grad_w2_EDF[:1]
+        strided_singleton_EDF = grad_w2_EDF[::2]
+        self.assertTrue(strided_singleton_EDF.is_contiguous())
+        self.assertEqual(strided_singleton_EDF.stride(), (131072, 256, 1))
+        for capacity, arena_elements, accepted, padded_rows in (
+            (0, 1024, True, 0),
+            (1, 1024, False, 128),
+            (2, 1024, True, 128),
+            (128, 1024, False, 128),
+            (129, 1024, False, 256),
+            (2, 2**31 - 1, True, 128),
+            (2, 2**31, False, 128),
+        ):
+            with self.subTest(capacity=capacity, arena_elements=arena_elements):
+                arena_bytes = torch.empty(
+                    2 * arena_elements, dtype=torch.uint8, device="meta"
+                )
+                experts = TrainingExperts(
+                    config,
+                    arena_bytes,
+                    counts_E,
+                    count_1,
+                    capacity,
+                    forward_offsets_E1=offsets_E1,
+                )
+                self.assertEqual(experts._rows(256).size(0), padded_rows)
+                self.assertEqual(
+                    experts.supports_weight_gradient(grad_w2_EDF, False), accepted
+                )
+                self.assertEqual(
+                    experts.supports_weight_gradient(singleton_EDF, False), accepted
+                )
+                self.assertFalse(
+                    experts.supports_weight_gradient(strided_singleton_EDF, False)
+                )
+        self.assertTrue(supports_gather_projection(16_384, 4096, 2**31 - 1))
+        self.assertFalse(supports_gather_projection(16_384, 4096, 2**31))
+        self.assertFalse(supports_gather_projection(16_384, 4352, 1024))
+        self.assertFalse(supports_gather_projection(16_383, 4096, 1024))
+
+    def test_helion_bf16_peer_reservation_and_spill(self) -> None:
+        """The static peer copy is charged to device scratch and a real spill is rejected."""
+        config = _small_config(
+            max_num_local_input_tokens=8192, inference=True, backend="helion"
+        )
+        plan = dist_moe.plan_memory(config, ep_size=2)
+        self.assertEqual(plan.inference_operand_bytes, 256 * 256 * 2)
+        self.assertLessEqual(plan.inference_operand_bytes, plan.device_scratch_bytes)
+        self.assertIsNone(
+            dist_moe.plan_memory(
+                dataclasses.replace(config, backend="native"), 2
+            ).inference_operand_bytes
+        )
+        with self.assertRaisesRegex(ValueError, "VMM host spill"):
+            dist_moe.plan_memory(
+                dataclasses.replace(
+                    config, vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=2.0)
+                ),
+                2,
+            )
 
     def test_situ_glu_defaults_match_public_fields(self) -> None:
         """Gate and up defaults match the public SiTU-GLU configuration fields."""
@@ -2566,8 +2792,25 @@ class DistMoeKernelTest(unittest.TestCase):
         shapes. Top-2 of 4 local experts at EP 1, 8 tokens: the pointer tables
         hold 8 x 2 = 16 rows, below num_experts x tokens = 32. Equality is exact.
         """
-        context, case_a, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        backends = ["native"]
+        if _has_helion_dist_moe():
+            backends.append("helion")
+        for backend in backends:
+            for flattened in (False, True):
+                with self.subTest(backend=backend, flattened=flattened):
+                    self._check_bf16_training_state_shapes(backend, flattened)
+
+    def _check_bf16_training_state_shapes(
+        self, backend: Literal["native", "helion"], flattened: bool
+    ) -> None:
+        """Compare the nine saved-tensor layouts from fake and real registered calls."""
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            inference=False, backend=backend
+        )
         x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+        if flattened:
+            w13_EFD = w13_EFD.flatten(0, 1)
+            w2_EDF = w2_EDF.flatten(0, 1)
         for tensor in (x_TD, topk_scores_TK, w13_EFD, w2_EDF):
             tensor.requires_grad_()
 
@@ -3143,6 +3386,96 @@ class DistMoeKernelTest(unittest.TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
+    def test_bf16_inference_preserves_cow_scores(self) -> None:
+        """Top-1 uses the ordinary reduction. Eager and capture must preserve the score alias."""
+        backends = ("native", "helion") if _has_helion_dist_moe() else ("native",)
+        for backend in backends:
+            with self.subTest(backend=backend):
+                ctx, (x_TD, ids_TK, scores_TK), _, w13, w2 = self._create_case(
+                    top_k=1, inference=True, backend=backend
+                )
+                run = partial(
+                    dist_moe.routed_experts,
+                    x_TD,
+                    ids_TK,
+                    w13_weight=w13,
+                    w2_weight=w2,
+                    context=ctx,
+                )
+                expected_TD = run(scores_TK)
+                alias_TK = scores_TK._lazy_clone()
+                address = alias_TK.const_data_ptr()
+                torch.testing.assert_close(run(alias_TK), expected_TD, rtol=0, atol=0)
+                self.assertTrue(torch._C._is_cow_tensor(alias_TK))
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replay_TD = run(alias_TK)
+                graph.replay()
+                torch.testing.assert_close(replay_TD, expected_TD, rtol=0, atol=0)
+                self.assertTrue(torch._C._is_cow_tensor(alias_TK))
+                self.assertEqual(alias_TK.const_data_ptr(), address)
+                del graph
+
+    @_requires_helion()
+    def test_helion_bf16_offset_weights_match_aligned_weights(self) -> None:
+        """Check outputs and all four training gradients for contiguous, misaligned weights."""
+        self._check_helion_weight_layout(num_experts=2)
+
+    @_requires_helion()
+    def test_helion_bf16_singleton_weight_stride_matches_canonical(self) -> None:
+        """Check aligned singleton expert views through forward and all four gradients."""
+        self._check_helion_weight_layout(num_experts=1)
+
+    def _check_helion_weight_layout(self, num_experts: int) -> None:
+        """Compare a noncanonical weight layout with its ordinary contiguous control."""
+        _init_single_rank_nccl()
+        for inference in (True, False):
+            with self.subTest(inference=inference):
+                ctx, inputs, _, w13, w2 = self._create_case(
+                    num_experts=num_experts,
+                    top_k=num_experts,
+                    backend="helion",
+                    inference=inference,
+                )
+
+                def variant(weight):
+                    """Return an aligned odd singleton stride or a two-byte offset."""
+                    if num_experts == 1:
+                        view = weight.as_strided(
+                            weight.shape, (1, *weight.stride()[1:])
+                        )
+                        self.assertTrue(view.is_contiguous())
+                        self.assertEqual(view.const_data_ptr(), weight.const_data_ptr())
+                        return view
+                    view = _offset_copy(weight, 1)
+                    self.assertEqual(view.const_data_ptr() % 16, 2)
+                    return view
+
+                grad = torch.randn_like(inputs[0])
+
+                def step(up, down):
+                    """Run a full step with the supplied weight storage."""
+                    x, ids, scores = inputs
+                    x, scores, up, down = [
+                        v.detach().requires_grad_(not inference)
+                        for v in (x, scores, up, down)
+                    ]
+                    with torch.set_grad_enabled(not inference):
+                        y = dist_moe.routed_experts(x, ids, scores, up, down, ctx)
+                        if inference:
+                            return (y,)
+                        y.backward(grad)
+                    gradients = (x.grad, scores.grad, up.grad, down.grad)
+                    self.assertTrue(all(value is not None for value in gradients))
+                    return y.detach(), *gradients
+
+                try:
+                    expected = step(w13, w2)
+                    actual = step(variant(w13), variant(w2))
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                finally:
+                    ctx.close()
+
     def _create_case(
         self,
         *,
@@ -3153,6 +3486,8 @@ class DistMoeKernelTest(unittest.TestCase):
         intermediate_dim: int = 256,
         max_moe_layers_per_activation_slot: int = 1,
         num_activation_slots: int = 1,
+        activation_slot_capacity_factor: float = 1.0,
+        backend: Literal["native", "helion"] = "native",
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
@@ -3171,6 +3506,8 @@ class DistMoeKernelTest(unittest.TestCase):
             intermediate_dim: Expert hidden width.
             max_moe_layers_per_activation_slot: Sequential MoE layers sharing one slot.
             num_activation_slots: Number of independent activation slots.
+            activation_slot_capacity_factor: Saved-state budget relative to balanced traffic.
+            backend: Backend selected for the expert projections.
             activation: SwiGLU variant used by the expert MLP.
             swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
             swiglu_limit: Preactivation bound for clamped SwiGLU.
@@ -3233,8 +3570,11 @@ class DistMoeKernelTest(unittest.TestCase):
                 num_experts=num_experts,
                 max_moe_layers_per_activation_slot=max_moe_layers_per_activation_slot,
                 device_scratch_capacity_factor=1.0,
-                activation_slot_capacity_factor=(None if inference else 1.0),
+                activation_slot_capacity_factor=(
+                    None if inference else activation_slot_capacity_factor
+                ),
                 num_activation_slots=0 if inference else num_activation_slots,
+                backend=backend,
                 block_scaled=block_scaled,
                 activation=activation,
                 swiglu_alpha=swiglu_alpha,
@@ -4285,6 +4625,85 @@ class DistMoeKernelTest(unittest.TestCase):
                 del output_TD, graph_args, graphed
                 context.close()
 
+    @_requires_helion()
+    def test_helion_training_graph_reuses_saved_and_recomputed_slots(self) -> None:
+        """Replay two live slots with changed routing and both planner decisions.
+
+        Each output and all four gradients must exactly match uncaptured
+        execution. The first backward runs while the second slot is selected.
+        """
+        from dist_moe import _activation_buffer
+
+        for factor in (0.0, 1.0):
+            context, case_a, case_b, w13, w2 = self._create_case(
+                inference=False,
+                backend="helion",
+                num_activation_slots=2,
+                activation_slot_capacity_factor=factor,
+            )
+            try:
+                w13.requires_grad_()
+                w2.requires_grad_()
+                a = tuple(t.clone() for t in case_a)
+                b = tuple(t.clone() for t in case_b)
+                for x, _, scores in (a, b):
+                    x.requires_grad_()
+                    scores.requires_grad_()
+
+                def step():
+                    """Run two overlapping saved forwards and release their own slots."""
+                    ys = []
+                    for slot, args in enumerate((a, b)):
+                        context.select_activation_slot(slot, 1)
+                        ys.append(dist_moe.routed_experts(*args, w13, w2, context))
+                    results = []
+                    for y, (x, _, scores) in zip(ys, (a, b), strict=True):
+                        results.append(y)
+                        results.extend(
+                            torch.autograd.grad(
+                                y, (x, scores, w13, w2), torch.ones_like(y)
+                            )
+                        )
+                    return results
+
+                def inputs(reverse):
+                    """Load the two samples in either order at the original addresses."""
+                    first, second = (case_b, case_a) if reverse else (case_a, case_b)
+                    _copy_inputs(a, first)
+                    _copy_inputs(b, second)
+
+                expected = []
+                decisions = []
+                planner = _activation_buffer.get_forward_plan
+
+                def observe(*args, **kwargs):
+                    """Keep the actual device decisions from the uncaptured reference calls."""
+                    plan = planner(*args, **kwargs)
+                    decisions.append(plan.need_recompute)
+                    return plan
+
+                with mock.patch.object(_activation_buffer, "get_forward_plan", observe):
+                    for reverse in (False, True):
+                        inputs(reverse)
+                        expected.append([t.detach().clone() for t in step()])
+                self.assertEqual(
+                    [bool(t.item()) for t in decisions], [factor == 0.0] * 4
+                )
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = step()
+                for index in (0, 1, 0):
+                    inputs(bool(index))
+                    graph.replay()
+                    torch.testing.assert_close(
+                        captured, expected[index], atol=0, rtol=0
+                    )
+                    self.assertEqual(
+                        context.activation_buffer.moe_layer_id.tolist(), [0, 0]
+                    )
+            finally:
+                context.close()
+
     def test_mxfp8_inference_cuda_graph_has_no_autograd_state(self) -> None:
         """Prepared no-grad calls never read storage-free logical weights.
 
@@ -4714,7 +5133,11 @@ class DistMoeKernelTest(unittest.TestCase):
                 torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
     def test_bf16_modes_are_visible_to_non_strict_tracing(self) -> None:
-        """Trace BF16 training and inference through their registered ops."""
+        """Trace the registered BF16 ops and compare replay to eager bitwise.
+
+        Include an emulated Helion payload so storage setup stays outside
+        both non-strict tracing and the fake inference preflight.
+        """
 
         def bind_run(
             w13_EFD: torch.Tensor,
@@ -4740,19 +5163,26 @@ class DistMoeKernelTest(unittest.TestCase):
 
             return run
 
-        for inference, activation, block_major in (
-            (False, "swiglu", False),
-            (True, "swiglu", False),
-            (False, "situ_glu", False),
-            (True, "situ_glu", False),
-            (True, "swiglu", True),
-        ):
+        cases = [
+            (False, "swiglu", False, "native"),
+            (True, "swiglu", False, "native"),
+            (False, "situ_glu", False, "native"),
+            (True, "situ_glu", False, "native"),
+            (True, "swiglu", True, "native"),
+        ]
+        if _has_helion_dist_moe():
+            cases.append((True, "swiglu", False, "helion"))
+        for inference, activation, block_major, backend in cases:
             with self.subTest(
-                inference=inference, activation=activation, block_major=block_major
+                inference=inference,
+                activation=activation,
+                block_major=block_major,
+                backend=backend,
             ):
                 context, case_a, case_b, w13, w2 = self._create_case(
                     inference=inference,
                     activation=activation,
+                    backend=backend,
                 )
                 if block_major:
                     w13 = dist_moe.prepare_bf16_block_major_weight(w13)
@@ -4761,6 +5191,9 @@ class DistMoeKernelTest(unittest.TestCase):
                     for tensor in (case_a[0], case_a[2], w13, w2):
                         tensor.requires_grad_()
                 run = bind_run(w13, w2, context)
+                if inference:
+                    with FakeTensorMode(allow_non_fake_inputs=True):
+                        self.assertEqual(run(*case_a).shape, case_a[0].shape)
                 traced = make_fx(run)(*case_a)
                 targets = {
                     node.target
@@ -4805,7 +5238,18 @@ class DistMoeKernelTest(unittest.TestCase):
 
     def test_clip_statistics_are_graph_visible(self) -> None:
         """Clip counters are exact, optional, and visible to tracing and AC."""
-        context, case_a, _, w13, w2 = self._create_case(inference=False)
+        self._check_clip_statistics("native")
+
+    @_requires_helion()
+    def test_helion_clip_statistics_are_graph_visible(self) -> None:
+        """Verify the split stats call after Helion W13 gives exact counters and unchanged output under tracing."""
+        self._check_clip_statistics("helion")
+
+    def _check_clip_statistics(self, backend: Literal["native", "helion"]) -> None:
+        """Compare the counters and output exactly and check that tracing keeps the mutation."""
+        context, case_a, _, w13, w2 = self._create_case(
+            inference=False, backend=backend
+        )
         x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
         x_TD.copy_(
             torch.where(
@@ -4846,17 +5290,10 @@ class DistMoeKernelTest(unittest.TestCase):
             options=options,
         )
         torch.testing.assert_close(observed_TD, baseline_TD, rtol=0, atol=0)
-        torch.testing.assert_close(
-            stats_out_3,
-            _reference_swiglu_clip_stats(
-                x_TD,
-                topk_expert_ids_TK,
-                w13,
-                clip_limit=0.0,
-            ),
-            rtol=0,
-            atol=0,
+        expected_stats_3 = _reference_swiglu_clip_stats(
+            x_TD, topk_expert_ids_TK, w13, clip_limit=0.0
         )
+        torch.testing.assert_close(stats_out_3, expected_stats_3, rtol=0, atol=0)
         context.reset()
         traced = make_fx(
             lambda x_TD, topk_expert_ids_TK, topk_scores_TK: dist_moe.routed_experts(
@@ -4871,7 +5308,9 @@ class DistMoeKernelTest(unittest.TestCase):
         )(*case_a)
 
         context.reset()
-        traced(*case_a)
+        stats_out_3.fill_(-1)
+        torch.testing.assert_close(traced(*case_a), baseline_TD, rtol=0, atol=0)
+        torch.testing.assert_close(stats_out_3, expected_stats_3, rtol=0, atol=0)
         expected_total = case_a[0].shape[0] * case_a[1].shape[1] * w2.shape[2]
         self.assertEqual(stats_out_3[2].item(), expected_total)
         self.assertGreaterEqual(stats_out_3[0].item(), 0)

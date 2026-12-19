@@ -3382,8 +3382,9 @@ def _fake_registered_bf16_forward(
     from dist_moe._routing_metadata import _routing_ptrs_capacity
 
     context = _get_context(context_id)
-    num_local_experts = w13_EFD.shape[0]
-    world_size = context.config.num_experts // num_local_experts
+    # A flattened W13 has one row per output channel, not per expert.
+    world_size = context.group.size()
+    num_local_experts = context.config.num_experts // world_size
     if context.memory_plan is None:
         raise RuntimeError(f"BF16 context {context_id} has no memory plan")
     # Same arguments as the real forward's `dist_dispatch_routing` call.
