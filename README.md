@@ -33,8 +33,9 @@ graph-stable PyTorch operations needed to execute routed experts.
 | MXFP8 E4M3 | Staged or Mega | Yes | Yes |
 | NVFP4 | Staged or Mega | No | Yes |
 
-All supported modes work with non-strict `make_fx`, CUDA graphs, and optional
-VMM host-backed scratch. Training modes include forward and backward.
+All supported modes work with non-strict `make_fx` and CUDA graphs. Training
+modes include forward and backward. The native backend also supports
+[optional VMM host-backed scratch](docs/vmm.md). Helion requires device-resident scratch.
 
 The package also supports prepared MXFP8 and NVFP4 weights, device-selected
 activation slots, plain and clamped SwiGLU, BF16 and MXFP8 E4M3 SiTU-GLU,
@@ -80,6 +81,42 @@ The initial release is validated with this runtime:
 The PyTorch wheel runtime and the toolkit used for JIT compilation are separate
 compatibility requirements. Importing `dist_moe` does not initialize CUDA or a
 process group, but execution has no CPU fallback.
+
+### Helion backend
+
+Install `dist-moe[helion]` to use Helion 1.6.4 or newer. Set
+`backend="helion"` on `dist_moe.Config` for training, or also set
+`inference=True` for inference. The default backend is `"native"`.
+Helion rejects plans that require physical VMM host spill.
+
+With Helion 1.6.4, use `backend="native"` if clamped SwiGLU inputs can
+contain NaNs. BF16 backward in that release can return a nonzero up
+gradient for a NaN up input.
+MXFP8 training and inference can replace NaNs
+with finite clamp bounds.
+
+The Helion BF16 inference path takes ordinary contiguous expert weights. It requires
+SM100 or SM103, a hidden dimension divisible by 256, and an intermediate
+dimension divisible by 128. Use the default SM count and GEMM preset. The
+Helion gate supports SwiGLU, clamped SwiGLU, and SiTU-GLU. Clip statistics
+are available in training. Training uses the same registered autograd,
+activation slots, recomputation, and gradient ownership as native BF16.
+See [BF16 execution](docs/bf16_execution.md).
+
+For MXFP8 inference, select `block_scaled=dist_moe.BlockScaledConfig()` on a
+Helion inference context. The staged E4M3 projections use the public symmetric
+buffers and postprocessing, on one or two SM103 GPUs with two to eight local
+experts. Native BF16 weights and prepared MXFP8 weights are both supported.
+G8-interleaved W13 fuses the gate and quantization in its projection. Each
+rank must supply the same token count. Helion inference requires
+`fast_math=False`. Native GEMM tuning options belong to
+`backend="native"`.
+
+For MXFP8 training, set `inference=False` and use the default precise gate
+(`fast_math=False`). The staged projections reuse the public activation
+planner, including conditional recomputation, and support raw or
+training-prepared 32×32 weights. Both pipeline settings use this path.
+Autograd computes gradients for the input, routing scores and both weights.
 
 ### Verify the installation
 
@@ -273,14 +310,16 @@ That failure terminates the distributed iteration and invalidates the CUDA
 execution context; it is not a recoverable Python input error.
 
 Padding remains part of the physical `T` rows. Set an inactive route's expert
-ID to `-1` and its score to zero. Dist-MoE excludes that route from routing,
-communication, scratch demand, expert computation, output, and gradients. A
-row whose `K` IDs are all `-1` therefore produces an exact zero row while the
-returned tensor remains `[T, D]`; mixed valid and inactive routes are allowed.
+ID to `-1` and its score to zero. Dist-MoE skips that route when counting expert
+rows, allocating route scratch, and computing outputs and gradients. A row
+whose `K` IDs are all `-1` produces an exact zero row in the `[T, D]` output.
+A token may have both valid and inactive routes. Native expert communication
+skips the inactive routes' payloads. Some Helion paths stage the entire peer
+input buffer, including padded token rows.
 Values outside `[-1, num_experts)` violate the caller contract. For integration
-debugging, `ExecutionOptions(validate_expert_ids=True)` checks that range in
-fused training publication or before native inference publication, and
-device-traps on failure.
+debugging, `ExecutionOptions(validate_expert_ids=True)` checks that range
+and traps on invalid IDs. Helion block-scaled inference validates the IDs
+before publication. Other paths check them in the publisher.
 
 <a id="choose-a-precision-and-pipeline"></a>
 ## Choose a precision and pipeline
@@ -565,21 +604,23 @@ prepared_w2 = dist_moe.prepare_block_scaled_weight(
 ```
 
 For MXFP8, `weight_block_size="32x32"` preserves training's quantized weight
-values while retaining only forward operands. It works with either pipeline;
-fused SwiGLU additionally requires Mega. Unspecified preparation keeps 32x32
+values while retaining only forward operands in either pipeline. Unspecified
+preparation keeps 32x32
 training and 1x32 inference defaults. Explicit `"1x32"` selects the inference
 default, with an independent scale per row and 32 columns. This option applies
 only to MXFP8 inference; NVFP4 uses its own preparation policy.
 
-`fuse_swiglu=True` is a Mega-inference W13 option. Preparation quantizes the
+Use a Mega inference policy to prepare interleaved W13 with `fuse_swiglu=True`.
+Helion MXFP8 inference can consume it with either pipeline. Native G8 execution
+requires Mega inference. Preparation quantizes the
 canonical gate/up weights first, then places quantized rows and their scales
 in adjacent groups of eight. This lets the inference kernel fuse SwiGLU
 without changing the logical BF16 source. Do not enable it for W2 or training.
 The default remains concatenated weight preparation, including the staged
-pipeline. Device-only Mega inference uses aligned views of context-owned
-scratch for either layout, with the automatic tensor-map policy. VMM inference
-keeps GPU-planned offsets and device-prepared tensor maps; it does not use the
-static scratch layout. Both preparation modes are registered operations with FakeTensor
+pipeline. Device-only native Mega inference uses aligned views of context-owned
+scratch for either layout, with the automatic tensor-map policy. Native VMM
+inference keeps GPU-planned offsets and device-prepared tensor maps. Helion
+inference allocates its expert operands separately. Both preparation modes are registered operations with FakeTensor
 metadata; actual quantization occurs only when the operation executes.
 
 Training integrations may refill compatible prepared MXFP8 storage with the

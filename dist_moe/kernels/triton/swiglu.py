@@ -74,8 +74,8 @@ def _apply_swiglu_fwd(
 ):
     """Apply the selected SwiGLU-family forward activation in fp32."""
     if CLAMPED:
-        g = tl.minimum(x, LIMIT)
-        u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
+        g = tl.minimum(x, LIMIT, propagate_nan=tl.PropagateNan.ALL)
+        u = tl.clamp(y, -LIMIT, LIMIT, propagate_nan=tl.PropagateNan.ALL)
         return g * sigmoid(ALPHA * g, FAST_MATH=FAST_MATH) * (u + 1.0)
     if SITU_GLU:
         return _situ_glu_fwd(
@@ -715,11 +715,10 @@ def _triton_swiglu_bwd(
             ).to(tl.float32)
 
             if CLAMPED:
-                # Grad is zeroed where the PRE-clamp value is on the saturating
-                # side of the bound. The explicit backward contract keeps the
-                # grad at exactly +/-LIMIT and saturates only outside the bounds.
-                g = tl.minimum(x, LIMIT)
-                u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
+                # Finite clamp boundaries keep their gradients. A NaN gate
+                # propagates through silu. A NaN up input has zero up gradient.
+                g = tl.minimum(x, LIMIT, propagate_nan=tl.PropagateNan.ALL)
+                u = tl.clamp(y, -LIMIT, LIMIT, propagate_nan=tl.PropagateNan.ALL)
                 s = sigmoid(ALPHA * g, FAST_MATH=FAST_MATH)
                 silu = g * s
                 d_silu = s + ALPHA * g * s * (1.0 - s)
@@ -729,7 +728,7 @@ def _triton_swiglu_bwd(
                 tl.store(ptr_dx + t[:, None] * stride_dx_t + d[None, :], dx, mask=mask)
 
                 dy = dz * silu
-                dy = tl.where((y > LIMIT) | (y < -LIMIT), 0.0, dy)
+                dy = tl.where((y >= -LIMIT) & (y <= LIMIT), dy, 0.0)
                 tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
             elif SITU_GLU:
                 dx, gate, tanh_up = _situ_glu_bwd_gate(

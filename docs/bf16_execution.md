@@ -119,6 +119,43 @@ activation contents. Non-strict `make_fx` retains the opaque operations, and
 CUDA graphs replay the same preallocated addresses. Full `torch.compile` and
 strict export are not part of this release contract.
 
+### Helion expert kernels
+
+With `Config(backend="helion")`, the BF16 expert projections use the
+packaged Helion kernels. Both backends use the public peer barriers,
+postprocessing and top-k reduction. The [memory planner](memory_planner.md)
+describes private CUDA temporaries and the context-owned arena.
+
+In BF16 inference, the two-rank router checks both published token counts
+and the receive capacity. For short top-k lists it places the input directly
+in expert order, sharing a token load across its local experts. For larger
+bounded routes it copies the remote rows into the context’s reserved scratch
+while it builds the peer pointer tables.
+The short W13 projection owns its result, so its gather buffer can hold the
+gate output for W2 when the dimensions fit. For a 256-wide input and gate
+on a compact two-rank route with signed 32-bit row indices, the router
+also records the destination of each live expert row. On this layout W13
+applies the gate before writing its output, and W2 writes directly to
+the peer slots. Long two-rank calls can gather
+the input and apply the gate inside W13, then write W2 directly into the
+peer slots selected by routing.
+
+In training, a bounded peer scan can
+produce the forward and backward pointer tables together. Forward publishes
+the gathered input and ungated W13 rows at the offsets selected by the planner.
+Backward reads the saved slot or conditionally rebuilds those rows under
+the device planner's predicate, then recomputes the gated rows for W2 WGRAD.
+For longer two-rank calls, the W2 projection and the W13 input-gradient
+projection can write directly to the peer slots selected by routing. Backward
+reconstructs their ownership from the saved pointers and counts. A tall
+forward can gather and activate W13 in one launch, and its W2 input gradient
+can similarly gather the incoming output gradient. During CUDA graph capture,
+a device conditional can skip the replay launches for a retained slot when
+both weight gradients consume private rows. The gradient gate then renews H2.
+The Helion ragged-K weight-gradient kernel overwrites complete BF16
+256-by-256 output tiles. The native grouped WGRAD handles FP32 destinations,
+accumulation, and other output layouts.
+
 ### Forward-only evaluation with a training context
 
 The public boundary derives backward retention for each call. Under

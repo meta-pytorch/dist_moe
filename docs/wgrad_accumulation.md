@@ -1,9 +1,10 @@
 # WGRAD Accumulation
 
-Weight-gradient (**WGRAD**) kernels can write a new gradient or add directly
-into an existing destination. Direct accumulation removes a separate
-full-gradient add, but it also makes ownership and execution order part of the
-correctness contract.
+Weight gradients (**WGRAD**) can be returned as new tensors or accumulated
+into existing destinations. Native reduction-store kernels can perform the
+addition while writing the GEMM result. Other implementations use a temporary
+gradient and a separate addition. The caller owns the accumulation window and
+the ordering of writes to each destination.
 
 This guide explains the public `parameter.grad` path first. The final section
 covers frameworks that own a separate gradient buffer.
@@ -52,7 +53,9 @@ accumulation window.
 The public path keeps ordinary PyTorch gradient ownership. Before either WGRAD
 kernel launches, Dist-MoE resolves the current gradients for both expert
 parameters. Each destination must be a contiguous local tensor with the
-expected shape, dtype, and device.
+expected shape, dtype, and device. A flat gradient allocation shared among
+parameters must also align each native output address. A 128-byte boundary
+satisfies both the BF16 and block-scaled native grouped WGRAD adapters.
 
 For ordinary tensors and views, Dist-MoE follows the view base to the leaf that
 owns `.grad`. When a local compute tensor is a view of a distributed parameter,
@@ -87,16 +90,20 @@ Later serialized contributions use the existing storage:
 ```text
 both parameter.grad tensors exist
   -> the autograd function passes them to backward_accumulate_
-  -> WGRAD kernels add directly into those tensors
+  -> the chosen backward implementation adds each contribution into its destination
   -> the registered operation returns only input and router-score gradients
   -> the autograd function returns None for both logical weight gradients
   -> AccumulateGrad cannot add the result a second time
 ```
 
-Both destinations are resolved and validated before either kernel runs. If
-only one gradient exists, Dist-MoE uses the functional backward for both
-weights and lets ordinary `AccumulateGrad` handle the existing side. It never
-partially mutates one destination and then discovers that the other is invalid.
+Dist-MoE resolves both destinations before either kernel runs. An invalid
+shape, dtype, device or contiguity is reported before either gradient is
+modified. With only one existing parameter gradient, the registered path
+uses functional backward for both weights and lets `AccumulateGrad` add to
+the existing side. An eager extension such as `weights_preprocess_fn` resolves
+each parameter independently. Its backward adds into the existing gradient,
+allocates the missing gradient, clears the two parameter gradient fields, and
+returns both results for autograd to attach.
 
 <a id="understand-the-registered-operations"></a>
 ## Understand the registered operations
@@ -133,17 +140,16 @@ otherwise the resolver uses existing gradient storage and then the parameter
 dtype. W13 and W2 must resolve to the same BF16 or FP32 dtype before either
 kernel writes. The main README contains the complete precedence table.
 
-Fused accumulation is mathematically equivalent to a GEMM followed by a
-gradient add, but the rounding point differs:
-
-```text
-separate: BF16(previous + BF16(FP32 GEMM))
-fused:    BF16(FP32(previous) + FP32 GEMM)
-```
-
-The disabled path remains byte-identical to ordinary execution. The enabled
-path should be compared with a numerical tolerance appropriate for the
-selected destination dtype.
+The rounding point depends on the kernel and destination dtype. For a BF16
+destination, the native BF16 grouped WGRAD epilogue converts its FP32 GEMM
+accumulator to BF16 before a tensor-map reduce-add store. It computes
+`BF16(previous + BF16(GEMM))`. Helion MXFP8 computes a full FP32 weight
+gradient, adds the previous gradient in FP32, and casts active expert results
+when copying them back. For a BF16 destination it computes
+`BF16(FP32(previous) + GEMM)`. With an FP32 destination both paths retain FP32
+precision for the contribution and the addition. The disabled path retains
+ordinary execution's exact bits. Compare the enabled path with a tolerance
+appropriate for its destination dtype.
 
 <a id="capture-cuda-graphs"></a>
 ## Capture CUDA graphs
@@ -189,11 +195,27 @@ contract. This is a framework-level ownership protocol, not a property of the
 Dist-MoE kernels.
 
 An integration that owns the complete lifecycle may provide
-`wgrad_destination_fn`. Immediately before W13 or W2 WGRAD, Dist-MoE passes
-the projection name, grouped output shape, dtype, and device to the callback.
-The callback returns a contiguous destination and an explicit overwrite or
-accumulate choice. Dist-MoE writes there and returns no expert-weight gradient
-to ordinary autograd.
+`wgrad_destination_fn`. After backward's optional weight preprocessing,
+Dist-MoE requests the W13 destination and then the W2 destination. Both
+calls finish before either projection writes its gradient. Backward then
+computes W2 before W13.
+Each call receives the projection name, grouped output shape, dtype, and
+device, and returns a contiguous destination and an explicit overwrite or
+accumulate choice. The caller must keep the two destination ranges disjoint
+from each other and from operands still needed by backward, including prepared
+weight data and scales. Dist-MoE writes into the returned tensors and returns
+`None` to autograd for the expert-weight gradients. The integration owns
+these gradients through reduction and the optimizer step.
+
+Destinations written through a native tensor map need suitably aligned base
+addresses. The native BF16 grouped WGRAD launcher declares 128-byte alignment
+for its output placeholder, and the per-expert tensor-map update assumes at
+least 16-byte alignment. An ordinary fresh CUDA allocation has the required
+alignment. For slices of a shared flat allocation, preserve the selected
+kernel's alignment at each gradient's first element. A 128-byte boundary
+covers both native BF16 and block-scaled WGRAD. Helion MXFP8 accumulation
+uses an FP32 intermediate followed by an ordinary tensor update. The shared
+destination resolver checks shape, dtype, device and contiguity.
 
 The framework must then own every related operation:
 
@@ -214,8 +236,11 @@ Before enabling direct accumulation, verify all of the following:
 
 - W13 and W2 have one serialized writer at a time.
 - Both destinations exist before the accumulating backward begins.
-- Destination shape, dtype, device, contiguity, and lifetime match the logical
-  parameters.
+- Each destination is contiguous on the requested device and uses the
+  resolved WGRAD dtype. Parameter gradients have the local parameter's shape.
+  External callbacks return the grouped shape passed to `wgrad_destination_fn`.
+  Keep both tensors alive through their last writer and reader. A 128-byte
+  boundary at the first element covers the native adapters.
 - The reduction starts only after the final local contribution.
 - CUDA graph capture uses stable destination addresses.
 - Gradient hooks observe the updated storage exactly once per contribution.
