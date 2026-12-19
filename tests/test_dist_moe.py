@@ -90,6 +90,15 @@ from torch.utils.checkpoint import (
 )
 
 
+def _init_single_rank_nccl() -> torch.device:
+    """Use real symmetric memory for one rank on the current CUDA device."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    dist.init_process_group(
+        "nccl", store=dist.HashStore(), rank=0, world_size=1, device_id=device
+    )
+    return device
+
+
 def _is_blackwell() -> bool:
     """Return whether the current process can execute SM100 CuTe kernels.
 
@@ -391,6 +400,24 @@ def _blockscaled_tolerance(
 
 class DistMoeConfigTest(unittest.TestCase):
     """CPU validation tests for the public configuration surface."""
+
+    def test_flattened_weights_preserve_each_projection_width(self) -> None:
+        """Grouping preserves storage and rejects equal-size matrices with the wrong axes."""
+        context = mock.Mock(hidden_dim=16)
+        context.config.num_experts = 4
+        context.config.intermediate_dim = 8
+        w13 = torch.empty(32, 16)
+        w2 = torch.empty(32, 8)
+        with mock.patch.object(dist, "get_world_size", return_value=2):
+            a, b = api_impl._reshape_weights(w13, w2, context)
+            self.assertEqual(a.shape, (2, 16, 16))
+            self.assertEqual(b.shape, (2, 16, 8))
+            self.assertEqual(a.data_ptr(), w13.data_ptr())
+            self.assertEqual(b.data_ptr(), w2.data_ptr())
+            with self.assertRaisesRegex(ValueError, "flattened W13"):
+                api_impl._reshape_weights(w13.view(64, 8), w2, context)
+            with self.assertRaisesRegex(ValueError, "flattened W2"):
+                api_impl._reshape_weights(w13, w2.view(64, 4), context)
 
     def test_situ_glu_defaults_match_public_fields(self) -> None:
         """Gate and up defaults match the public SiTU-GLU configuration fields."""
@@ -3153,6 +3180,208 @@ class DistMoeKernelTest(unittest.TestCase):
         )
         self.addCleanup(context.close)
         return context, (x_a, ids_a, scores_a), (x_b, ids_b, scores_b), w13, w2
+
+    @staticmethod
+    def _compact_weight_step(
+        context, inputs, dy, w13, w2, *, train_scores=True, **options
+    ):
+        """Compare weight formats with the same inputs and upstream gradient."""
+        x, ids, scores = inputs
+        data = x.detach().requires_grad_()
+        route_scores = scores.detach().requires_grad_(train_scores)
+        output = dist_moe.routed_experts(
+            data,
+            ids,
+            route_scores,
+            w13,
+            w2,
+            context,
+            options=dist_moe.ExecutionOptions(**options),
+        )
+        output.backward(dy)
+        return output.detach(), data.grad, route_scores.grad
+
+    def test_compact_weight_preprocess_receives_original_sources(self) -> None:
+        """Rematerialize packed and flattened sources for BF16 and MXFP8 backward."""
+        _init_single_rank_nccl()
+        mxfp8 = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.MXFP8_E4M3, pipeline="staged"
+        )
+        for policy in (None, mxfp8):
+            ctx, inputs, _, w13, w2 = self._create_case(
+                num_experts=2, top_k=2, inference=False, block_scaled=policy
+            )
+            run = partial(
+                self._compact_weight_step, ctx, inputs, torch.randn_like(inputs[0])
+            )
+            for packed in (True, False):
+                with self.subTest(policy=policy, packed=packed):
+                    if packed:
+                        sources = [
+                            torch.randint(
+                                256,
+                                (w.numel() // 2,),
+                                dtype=torch.uint8,
+                                device=w.device,
+                            )
+                            for w in (w13, w2)
+                        ]
+                    else:
+                        sources = [
+                            w.to(torch.float8_e4m3fn).view(-1, 128) for w in (w13, w2)
+                        ]
+                        sources[0].requires_grad_()
+                    seen = []
+
+                    def unpack(source):
+                        """Expand the original format to a valid flattened compute weight."""
+                        seen.append((source.const_data_ptr(), source.shape))
+                        if packed:
+                            nibbles = torch.stack((source & 15, source >> 4), dim=-1)
+                            return (
+                                nibbles.to(torch.bfloat16)
+                                .sub_(7)
+                                .mul_(1 / 64)
+                                .view(-1, 256)
+                            )
+                        return source.to(torch.bfloat16).view(-1, 256)
+
+                    grouped = [
+                        unpack(w)
+                        .view_as(shape)
+                        .detach()
+                        .requires_grad_(w.requires_grad)
+                        for w, shape in zip(sources, (w13, w2), strict=True)
+                    ]
+                    seen.clear()
+
+                    reference = run(
+                        *grouped,
+                        weights_preprocess_fn=lambda w: w,
+                        train_scores=not packed,
+                    )
+                    actual = run(
+                        *sources, weights_preprocess_fn=unpack, train_scores=not packed
+                    )
+                    self.assertEqual(
+                        seen, [(w.const_data_ptr(), w.shape) for w in sources] * 2
+                    )
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    for source, weight in zip(sources, grouped, strict=True):
+                        if source.requires_grad:
+                            self.assertIsNotNone(source.grad)
+                            torch.testing.assert_close(
+                                source.grad.to(torch.bfloat16),
+                                weight.grad.view_as(source)
+                                .to(source.dtype)
+                                .to(torch.bfloat16),
+                                rtol=0,
+                                atol=0,
+                            )
+                        else:
+                            self.assertIsNone(source.grad)
+
+    def test_trainable_compact_weights_require_a_gradient_owner(self) -> None:
+        """Return compatible source gradients or deliver the logical WGRAD to its owner."""
+        _init_single_rank_nccl()
+        mxfp8 = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.MXFP8_E4M3, pipeline="staged"
+        )
+        for policy in (None, mxfp8):
+            with self.subTest(policy=policy):
+                self._check_compact_wgrad_ownership(policy)
+
+    def _check_compact_wgrad_ownership(self, policy) -> None:
+        """Compare two external ownership contracts with a native logical-weight step."""
+        ctx, (x, ids, scores), _, up, down = self._create_case(
+            num_experts=2, top_k=2, inference=False, block_scaled=policy
+        )
+        compact = up[:, ::2, :].contiguous().to(torch.float8_e4m3fn).reshape(-1)
+        dy = torch.randn_like(x)
+
+        def expand(weight):
+            """Materialize repeated expert rows from the compact FP8 W13."""
+            if weight.ndim == 1:
+                return (
+                    weight.to(torch.bfloat16)
+                    .view(2, 256, 256)
+                    .repeat_interleave(2, dim=1)
+                )
+            return weight
+
+        run = partial(
+            self._compact_weight_step,
+            ctx,
+            (x, ids, scores),
+            dy,
+            weights_preprocess_fn=expand,
+        )
+        opts = dist_moe.ExecutionOptions(weights_preprocess_fn=expand)
+        source = compact.detach().requires_grad_()
+        with self.assertRaisesRegex(
+            ValueError,
+            "trainable w13 source has 131072 elements.*compute weight has 262144",
+        ):
+            dist_moe.routed_experts(x, ids, scores, source, down, ctx, options=opts)
+
+        logical = expand(compact).detach().requires_grad_()
+        canonical_down = down.detach().requires_grad_()
+        expected = run(logical, canonical_down)
+        record = mock.Mock(wraps=expand)
+        with torch.no_grad():
+            opts = dist_moe.ExecutionOptions(weights_preprocess_fn=record)
+            actual = dist_moe.routed_experts(
+                x, ids, scores, source, down, ctx, options=opts
+            )
+        self.assertIs(record.call_args_list[0].args[0], source)
+        self.assertIs(record.call_args_list[1].args[0], down)
+        torch.testing.assert_close(actual, expected[0], rtol=0, atol=0)
+
+        def keep(name, grad):
+            """Return a logical WGRAD, which has no ordinary compact W13 destination."""
+            return grad
+
+        with self.assertRaisesRegex(
+            ValueError, "wgrad_postprocess_fn must return None.*w13"
+        ):
+            run(
+                source,
+                down.detach().requires_grad_(),
+                wgrad_postprocess_fn=keep,
+            )
+
+        captured = {}
+
+        def consume(name, grad):
+            """Consume only the expanded projection's WGRAD."""
+            if name == "w13":
+                captured[name] = grad.clone()
+                return None
+            return grad
+
+        trainable_down = down.detach().requires_grad_()
+        actual_step = run(source, trainable_down, wgrad_postprocess_fn=consume)
+        torch.testing.assert_close(actual_step, expected, rtol=0, atol=0)
+        self.assertIsNone(source.grad)
+        torch.testing.assert_close(captured["w13"], logical.grad, rtol=0, atol=0)
+        torch.testing.assert_close(
+            trainable_down.grad, canonical_down.grad, rtol=0, atol=0
+        )
+
+        owned = {}
+
+        def destination(name, shape, dtype, device):
+            """Allocate each logical WGRAD directly in caller-owned storage."""
+            owned[name] = torch.empty(shape, dtype=dtype, device=device)
+            return owned[name], False
+
+        trainable_down = down.detach().requires_grad_()
+        actual_step = run(source, trainable_down, wgrad_destination_fn=destination)
+        torch.testing.assert_close(actual_step, expected, rtol=0, atol=0)
+        self.assertIsNone(source.grad)
+        self.assertIsNone(trainable_down.grad)
+        torch.testing.assert_close(owned["w13"], logical.grad, rtol=0, atol=0)
+        torch.testing.assert_close(owned["w2"], canonical_down.grad, rtol=0, atol=0)
 
     def test_context_accepts_bounded_token_shapes(self) -> None:
         """Reuse one training context from one row through its capacity."""

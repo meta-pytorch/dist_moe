@@ -54,13 +54,20 @@ from ._buffers import (
     _routing_token_count_view,
     SymmetricMemoryBuffer,
 )
-from ._context import _get_context, _reshape_weights
+from ._context import (
+    _get_context,
+    _reshape_weights,
+    _validate_compute_weights,
+    _validate_weight_dimensions,
+)
 from ._execution import (
     _KernelAutogradContext,
+    _compact_wgrad_sources,
     _postprocess_wgrad,
     _resolve_parameter_grad_destinations,
     _resolve_wgrad_destinations,
     _resolve_wgrad_output_dtype,
+    _source_wgrad,
     _weak_parameter_ref,
     _wgrad_accumulation_destinations,
     _WgradDestination,
@@ -118,6 +125,10 @@ if TYPE_CHECKING:
         WgradDestinationFn,
     )
     from .api import BlockScaledConfig, Context
+
+_MaterializeWeights = Callable[
+    [torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+]
 
 _PREPARED_WEIGHT_OPERAND_COUNT = 6
 _PREPARED_WEIGHT_PAIR_COUNT = 2 * _PREPARED_WEIGHT_OPERAND_COUNT
@@ -1125,7 +1136,7 @@ def _recompute_dynamic_mega_weight_quants(
     compute: _ComputeDispatch,
     *,
     inference_mode: bool,
-    weights_preprocess_fn: Callable[[torch.Tensor], torch.Tensor] | None,
+    weights_preprocess_fn: _MaterializeWeights | None,
 ) -> bool:
     """Return whether dynamic MXFP8 Mega quants should be rebuilt in backward.
 
@@ -1367,7 +1378,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
         num_tokens: int,
         num_experts: int,
         max_imbalance_factor: float,
-        weights_preprocess_fn: Callable[[torch.Tensor], torch.Tensor] | None,
+        weights_preprocess_fn: _MaterializeWeights | None,
         experts_postprocess_fn: _ResolvedExpertsPostprocess,
         num_sms: int | None,
         blockscaled_cfg: _BlockscaledConfig,
@@ -1514,11 +1525,14 @@ class _BlockScaledAutograd(torch.autograd.Function):
             inference_mode=inference_mode,
             weights_preprocess_fn=weights_preprocess_fn,
         )
-        # When weights are 2D, view to 3D for computation.
-        # Store original shapes to reshape gradients back in backward.
+        # Save callback sources before materialization. Gradient hooks may
+        # return their original layout; ordinary flat inputs use a grouped view.
         ctx.w13_orig_shape = None
         ctx.w2_orig_shape = None
-        if w13_weight.ndim == 2:
+        if weights_preprocess_fn is not None:
+            ctx.w13_orig_shape = w13_weight.shape
+            ctx.w2_orig_shape = w2_weight.shape
+        elif w13_weight.ndim == 2:
             ctx.w13_orig_shape = w13_weight.shape
             ctx.w2_orig_shape = w2_weight.shape
             hidden_dim = x_TD.shape[1]
@@ -1531,8 +1545,18 @@ class _BlockScaledAutograd(torch.autograd.Function):
             assert wgrad_parameter_refs is not None
             ctx.w13_param_ref, ctx.w2_param_ref = wgrad_parameter_refs
         if weights_preprocess_fn is not None:
-            w13_compute_EFD = weights_preprocess_fn(w13_weight)
-            w2_compute_EDF = weights_preprocess_fn(w2_weight)
+            w13_compute_EFD, w2_compute_EDF = weights_preprocess_fn(
+                w13_weight, w2_weight
+            )
+            ctx.compact_wgrad_sources = _compact_wgrad_sources(
+                w13_weight,
+                w2_weight,
+                w13_compute_EFD,
+                w2_compute_EDF,
+                save_for_backward=save_for_backward,
+                has_destination=wgrad_destination_fn is not None,
+                postprocess=wgrad_postprocess_fn,
+            )
         else:
             w13_compute_EFD = w13_weight
             w2_compute_EDF = w2_weight
@@ -2035,13 +2059,16 @@ class _BlockScaledAutograd(torch.autograd.Function):
             Gradients aligned with the forward arguments.
         """
         (grad_output_TD,) = grad_outputs
-        return _BlockScaledAutograd._backward_impl(ctx, grad_output_TD)
+        return _BlockScaledAutograd._backward_impl(
+            ctx, grad_output_TD, weight_grads_required=ctx.needs_input_grad[3:5]
+        )
 
     @staticmethod
     def _backward_impl(  # noqa: C901
         ctx: Any,
         grad_output_TD: torch.Tensor,
         *,
+        weight_grads_required: tuple[bool, bool] = (True, True),
         wgrad_destinations: tuple[_WgradDestination, _WgradDestination] | None = None,
     ) -> tuple[Any, ...]:
         """Run backward, recomputing forward intermediates when selected.
@@ -2049,6 +2076,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
         Args:
             ctx: Autograd context populated by :meth:`forward`.
             grad_output_TD: Gradient of the combined output with shape ``[T, D]``.
+            weight_grads_required: Whether autograd consumes each source gradient.
             wgrad_destinations: Optional prevalidated W13/W2 destinations.
 
         Returns:
@@ -2123,8 +2151,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
         # 2. Recreate callback-owned compute views before restoring or rebuilding
         # their block-scaled operands.
         if weights_preprocess_fn is not None:
-            w13_compute_EFD = weights_preprocess_fn(w13_weight)
-            w2_compute_EDF = weights_preprocess_fn(w2_weight)
+            w13_compute_EFD, w2_compute_EDF = weights_preprocess_fn(
+                w13_weight, w2_weight
+            )
         else:
             w13_compute_EFD = w13_weight
             w2_compute_EDF = w2_weight
@@ -2629,20 +2658,26 @@ class _BlockScaledAutograd(torch.autograd.Function):
 
         # 7. Restore logical weight shapes and suppress gradients whose storage
         # was supplied and mutated by an external owner.
-        if ctx.w13_orig_shape is not None:
-            if grad_w13_EFD is not None:
-                grad_w13_EFD = grad_w13_EFD.view(ctx.w13_orig_shape)
-            if grad_w2_EDF is not None:
-                grad_w2_EDF = grad_w2_EDF.view(ctx.w2_orig_shape)
-
-        external_wgrad_destination = ctx.wgrad_destination_fn is not None
-
+        compact_sources = getattr(ctx, "compact_wgrad_sources", ())
+        external = ctx.wgrad_destination_fn is not None
         return (
             grad_x_TD,
             None,  # topk_expert_ids_TK
             grad_topk_scores_TK,
-            None if external_wgrad_destination else grad_w13_EFD,
-            None if external_wgrad_destination else grad_w2_EDF,
+            _source_wgrad(
+                "w13",
+                grad_w13_EFD,
+                ctx.w13_orig_shape,
+                compact_sources=compact_sources,
+                return_to_source=weight_grads_required[0] and not external,
+            ),
+            _source_wgrad(
+                "w2",
+                grad_w2_EDF,
+                ctx.w2_orig_shape,
+                compact_sources=compact_sources,
+                return_to_source=weight_grads_required[1] and not external,
+            ),
             *((None,) * 39),
         )
 
@@ -2711,10 +2746,9 @@ def _run_blockscaled_eager(
     max_imbalance_factor: float,
     *,
     save_for_backward: bool,
-    weights_preprocess_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    weights_preprocess_fn: _MaterializeWeights | None = None,
     experts_postprocess_fn: _ExpertsOutputPostprocess = None,
     num_sms: int | None = None,
-    num_local_experts: int | None = None,
     inplace_wgrad_accum: bool = False,
     wgrad_parameter_owners: tuple[torch.Tensor, torch.Tensor] | None = None,
     wgrad_destination_fn: WgradDestinationFn | None = None,
@@ -2765,7 +2799,6 @@ def _run_blockscaled_eager(
             Typically used for post-expert normalization.
         num_sms: Optional number of SMs to use for grouped GEMM kernels. If None, uses all
             available SMs. Setting this allows reserving SMs for DP collectives overlap.
-        num_local_experts: Optional local expert count used to reshape flat weights.
         wgrad_output_dtype: Optional dtype for materialized expert weight gradients.
         wgrad_postprocess_fn: Optional callback applied when each WGRAD is ready.
         blockscaled_cfg: Resolved precision and staged/Mega pipeline policy.
@@ -2823,45 +2856,19 @@ def _run_blockscaled_eager(
     w13_native = w13_spec.w_native
     w2_native = w2_spec.w_native
 
-    # === Reshape if 2D weights provided ===
-    hidden_dim = x_TD.shape[1]
-    if num_local_experts is not None:
-        w13_EFD = w13_native.view(num_local_experts, -1, hidden_dim)
-        w2_EDF = w2_native.view(num_local_experts, hidden_dim, -1)
-    else:
-        w13_EFD = w13_native
-        w2_EDF = w2_native
-
     wgrad_parameter_refs = None
     if inplace_wgrad_accum:
         wgrad_parameter_refs = (
             _weak_parameter_ref(
-                w13_EFD,
+                w13_native,
                 (None if wgrad_parameter_owners is None else wgrad_parameter_owners[0]),
             ),
             _weak_parameter_ref(
-                w2_EDF,
+                w2_native,
                 (None if wgrad_parameter_owners is None else wgrad_parameter_owners[1]),
             ),
         )
 
-    # === Validation (always on 3D) ===
-    assert w13_EFD.shape[0] == w2_EDF.shape[0], (
-        f"w13 and w2 must have same number of local experts: "
-        f"w13.shape[0]={w13_EFD.shape[0]} != w2.shape[0]={w2_EDF.shape[0]}"
-    )
-    assert w13_EFD.shape[2] == w2_EDF.shape[1], (
-        f"Hidden dimensions must match: "
-        f"w13.shape[2]={w13_EFD.shape[2]} != w2.shape[1]={w2_EDF.shape[1]}"
-    )
-    assert w13_EFD.shape[1] == 2 * w2_EDF.shape[2], (
-        f"w13.shape[1] must be 2x w2.shape[2] for SwiGLU: "
-        f"w13.shape[1]={w13_EFD.shape[1]} != 2 * w2.shape[2]={2 * w2_EDF.shape[2]}"
-    )
-    assert x_TD.shape[1] == w13_EFD.shape[2], (
-        f"Input hidden dimension must match weight hidden dimension: "
-        f"x.shape[1]={x_TD.shape[1]} != w13.shape[2]={w13_EFD.shape[2]}"
-    )
     assert topk_expert_ids_TK.shape == topk_scores_TK.shape, (
         f"topk_ids and topk_scores must have same shape: "
         f"topk_ids.shape={topk_expert_ids_TK.shape} != topk_scores.shape={topk_scores_TK.shape}"
@@ -2873,7 +2880,9 @@ def _run_blockscaled_eager(
 
     topk = topk_expert_ids_TK.shape[1]
     num_tokens = x_TD.shape[0]
-    n_local_experts = w13_EFD.shape[0]
+    model_config = activation_buffer.model_config
+    assert model_config is not None
+    n_local_experts = model_config.num_local_experts
     group_size = dist.get_world_size(comm_group)
     num_experts = n_local_experts * group_size
 
@@ -2902,17 +2911,18 @@ def _run_blockscaled_eager(
         w13_spec,
         w2_spec,
         inference_mode=inference_mode,
-        hidden_dim=hidden_dim,
-        intermediate_dim=w2_EDF.shape[2],
+        hidden_dim=x_TD.shape[1],
+        intermediate_dim=model_config.intermediate_dim,
     )
 
     if not save_for_backward:
-        w13_spec = _detach_blockscaled_weight_spec(w13_spec)
-        w2_spec = _detach_blockscaled_weight_spec(w2_spec)
         x_TD = x_TD.detach()
         topk_scores_TK = topk_scores_TK.detach()
-        w13_native = w13_spec.w_native
-        w2_native = w2_spec.w_native
+        if weights_preprocess_fn is None:
+            w13_spec = _detach_blockscaled_weight_spec(w13_spec)
+            w2_spec = _detach_blockscaled_weight_spec(w2_spec)
+            w13_native = w13_spec.w_native
+            w2_native = w2_spec.w_native
 
     return _BlockScaledAutograd.apply(
         x_TD,
@@ -4553,11 +4563,24 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
     source_w2_EDF = prepared_w2.source if prepared_w2 is not None else w2_weight
     assert isinstance(source_w13_EFD, torch.Tensor)
     assert isinstance(source_w2_EDF, torch.Tensor)
-    source_w13_EFD, source_w2_EDF = _reshape_weights(
-        source_w13_EFD,
-        source_w2_EDF,
-        context,
-    )
+    preprocess = options.weights_preprocess_fn
+    materializer: _MaterializeWeights | None = None
+    if preprocess is None:
+        source_w13_EFD, source_w2_EDF = _reshape_weights(
+            source_w13_EFD, source_w2_EDF, context
+        )
+    else:
+        device = x_TD.device
+
+        def materialize(
+            w13: torch.Tensor, w2: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """Materialize the two original sources and validate the resulting compute weights."""
+            up, down = _reshape_weights(preprocess(w13), preprocess(w2), context)
+            _validate_compute_weights(up, down, context, device)
+            return up, down
+
+        materializer = materialize
 
     def prepared_tensors(
         weight: PreparedWeight | None,
@@ -4660,6 +4683,8 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
             else None
         ),
     )
+    if materializer is None:
+        _validate_weight_dimensions(source_w13_EFD, source_w2_EDF, context)
     return _run_blockscaled_eager(
         x_TD=x_TD,
         topk_expert_ids_TK=topk_expert_ids_TK,
@@ -4671,7 +4696,7 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
         activation_buffer=activation_buffer,
         max_imbalance_factor=context.config.device_scratch_capacity_factor,
         save_for_backward=save_for_backward,
-        weights_preprocess_fn=options.weights_preprocess_fn,
+        weights_preprocess_fn=materializer,
         experts_postprocess_fn=options.experts_output_postprocess,
         num_sms=context.config.num_sms,
         inplace_wgrad_accum=options.inplace_wgrad_accum,
