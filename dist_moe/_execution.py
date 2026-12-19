@@ -133,17 +133,20 @@ class ExecutionOptions:
             copy into this tensor; inference passes it to its mutable op.
             Callers own aggregation.
         swiglu_clip_limit: Finite threshold used for strict clip comparisons.
-        wgrad_destination_fn: Eager-only hook invoked before each WGRAD kernel.
-            It receives the projection name, grouped output shape, dtype, and
-            device. It returns a contiguous tensor with that exact shape,
-            dtype, and device plus whether the kernel should overwrite or
-            accumulate into its existing contents. The callback owns and
-            exposes that mutated destination, so WGRAD is not returned to
-            autograd.
+        wgrad_destination_fn: Eager-only hook called with ``"w13"`` and then
+            ``"w2"`` before either weight gradient is written. Each call also
+            receives the grouped output shape, dtype, and device and returns
+            ``(destination, accumulate)``. ``False`` overwrites the supplied
+            contiguous tensor and ``True`` adds to it. Its shape, dtype, device
+            and base alignment must satisfy the selected kernel.
+            The caller owns both destinations and must keep their written ranges
+            disjoint from each other and from operands still needed by backward.
+            The caller exposes the finished weight gradients through these tensors,
+            and autograd receives ``None`` for them.
         validate_expert_ids: Whether routing publication checks every expert ID
-            is in ``[-1, num_experts)`` before routing. Every routing
-            publication, training and inference, folds the check into the
-            fused publisher. Violations device-trap.
+            is in ``[-1, num_experts)`` before routing. Helion block-scaled
+            inference checks IDs separately before publication. Other
+            paths check them in the publisher. Invalid IDs trap on device.
         zero_out_padded_callback_inputs: Whether invalid route rows are zeroed
             before Python postprocess and observer callbacks. This is required
             when callbacks coexist with ``-1`` routes unless the caller
@@ -343,6 +346,25 @@ class PreparedWeight:
             object.__setattr__(prepared, name, value)
         return prepared
 
+    def _operands(self) -> tuple[torch.Tensor | None, ...]:
+        """Return the kernel operands in dispatcher order, excluding the logical source."""
+        return (
+            self.fprop_data,
+            self.fprop_scale,
+            self.dgrad_data,
+            self.dgrad_scale,
+            self.global_scale,
+            self.global_scale_inv,
+        )
+
+    def _validate_device(self, device: torch.device) -> None:
+        """Reject a foreign data or scale buffer before publishing or refilling weights."""
+        for operand in self._operands():
+            if operand is not None and operand.device != device:
+                raise ValueError(
+                    f"prepared weight operands must be on {device}, got {operand.device}"
+                )
+
     def storage_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return one representative tensor per owned quantized storage.
 
@@ -354,17 +376,9 @@ class PreparedWeight:
         Returns:
             Unique data, scale, and global-scale storage representatives.
         """
-        tensors = (
-            self.fprop_data,
-            self.fprop_scale,
-            self.dgrad_data,
-            self.dgrad_scale,
-            self.global_scale,
-            self.global_scale_inv,
-        )
         unique_tensors: list[torch.Tensor] = []
         unique_storages: list[torch.UntypedStorage] = []
-        for tensor in tensors:
+        for tensor in self._operands():
             if tensor is None:
                 continue
             storage = tensor.untyped_storage()

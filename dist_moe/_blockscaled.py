@@ -116,6 +116,7 @@ from .kernels.config import (
     BLOCKSCALED_DISPATCH_DIM_ALIGNMENT,
     DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF,
 )
+from .kernels._tensor_views import _read_only_kernel_input
 from .kernels.inference_config import _inference_routing_multiple
 
 if TYPE_CHECKING:
@@ -144,6 +145,7 @@ _FORWARD_ACTIVATION_OFFSETS = 30
 _FORWARD_RECOMPUTE_CONDITION = 31
 _FORWARD_POSTPROCESS_CONTEXT = 32
 _BACKWARD_STATE_TENSOR_COUNT = 21
+_HELION_ROUTE_TENSOR_COUNT = 2  # Expert boundaries and one buffer for both owner maps.
 _BACKWARD_WEIGHT_STATE = slice(0, _SAVED_WEIGHT_PAIR_COUNT)
 _BACKWARD_ROUTING_STATE = slice(10, 16)
 _BACKWARD_PLAN_STATE = slice(16, 21)
@@ -555,6 +557,9 @@ class _BlockscaledConfig:
     interleaved_fc13: bool = False
     routing_capacity: int | None = None
     static_inference_storage: bool = False
+    helion: bool = False
+    helion_factors: tuple[torch.Tensor, ...] | None = None
+    helion_wgrad_stream: torch.cuda.Stream | None = None
 
     @property
     def policy(self) -> _FusedBlockscaledFormatPolicy:
@@ -817,6 +822,11 @@ def _prepare_blockscaled_weight_impl(
             f"fused {cfg.format.value.upper()} requires pre-quantized weights "
             "with a per-expert global scale"
         )
+    if cfg.helion and not use_row_1d_quantization and not fuse_swiglu:
+        from ._helion.mxfp8_training import prepare_weight
+
+        q, fscale, dscale = prepare_weight(w)
+        return _BlockscaledWeight(w, q, fscale, q, dscale)
     _, _, sf_vec_size = block_scaled_format_constants(cfg.format)
     if use_row_1d_quantization or fuse_swiglu:
         if fuse_swiglu:
@@ -966,6 +976,7 @@ def _prepare_weight_handle(
     *,
     inference_mode: bool,
     prequantized: BlockscaledWeightSpec | None = None,
+    fuse_swiglu: bool = False,
 ) -> _WeightHandle:
     """Resolve native or caller-prepared weight operands.
 
@@ -1017,6 +1028,7 @@ def _prepare_weight_handle(
             w,
             compute.blockscaled,
             use_row_1d_quantization=inference_mode,
+            fuse_swiglu=fuse_swiglu,
         ),
     )
 
@@ -1445,6 +1457,8 @@ class _BlockScaledAutograd(torch.autograd.Function):
         # Prepared operands remain caller-owned; dynamic operands are retained
         # or regenerated according to the backward recomputation contract.
         input_dtype = x_TD.dtype
+        if inference_mode:
+            topk_scores_TK = _read_only_kernel_input(topk_scores_TK)
         auto_inference_tuning = inference_mode and config is None
         static_inference_storage = (
             inference_mode
@@ -1467,7 +1481,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
         )
         # Compact decode tuning assumes the Mega inference layout. Staged
         # offset-backed execution retains the asynchronous source defaults.
-        if inference_mode and blockscaled_cfg.mega:
+        if inference_mode and blockscaled_cfg.mega and not blockscaled_cfg.helion:
             from .kernels._environment import num_sms_per_device
             from .kernels.inference_config import _blockscaled_inference_config
 
@@ -1541,10 +1555,19 @@ class _BlockScaledAutograd(torch.autograd.Function):
         else:
             w13_compute_EFD = w13_weight
             w2_compute_EDF = w2_weight
+        fused_weight = False
+        if blockscaled_cfg.helion and inference_mode and w13_q_fprop is None:
+            from ._helion.blockscaled import block_lanes
+
+            world = dist.get_world_size(comm_group)
+            fused_weight = not block_lanes(
+                world, num_tokens, topk, num_local_experts
+            ) or (world * num_tokens > 128 and activation != "situ_glu")
         w13_handle = _prepare_weight_handle(
             w13_compute_EFD,
             compute,
             inference_mode=inference_mode,
+            fuse_swiglu=fused_weight,
             prequantized=BlockscaledWeightSpec(
                 w_native=w13_compute_EFD,
                 w_q_fprop=w13_q_fprop,
@@ -1569,6 +1592,38 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 w_global_scale_inv=w2_global_scale_inv,
             ),
         )
+
+        if blockscaled_cfg.helion and inference_mode:
+            from ._helion.blockscaled import inference_rows
+            from ._helion import gate_options
+
+            assert blockscaled_cfg.routing_capacity is not None
+            h3 = inference_rows(
+                x_TD,
+                topk_expert_ids_TK,
+                w13_handle.blockscaled,
+                w2_handle.blockscaled,
+                group=comm_group,
+                buffers=comm_buffer,
+                num_experts=num_experts,
+                max_recv_rows=blockscaled_cfg.routing_capacity,
+                cfg=replace(
+                    blockscaled_cfg,
+                    interleaved_fc13=blockscaled_cfg.interleaved_fc13 or fused_weight,
+                ),
+                gate=gate_options(
+                    activation,
+                    swiglu_alpha,
+                    swiglu_limit,
+                    situ_glu_gate_beta,
+                    situ_glu_up_beta,
+                ),
+                validate_ids=validate_expert_ids,
+            )
+            output, _, _, _ = experts_postprocess_fn.forward(
+                h3, topk_scores_TK, output_dtype=input_dtype, save=False
+            )
+            return output
 
         # 2. Publish local routing and dispatch payloads before constructing
         # peer pointers. The following barrier is the visibility boundary.
@@ -1701,26 +1756,42 @@ class _BlockScaledAutograd(torch.autograd.Function):
             )
 
         with record_function("moe_dispatch_routing"):
-            routing = dist_dispatch_routing(
-                tokens=x_TD,
-                expert_ids=topk_expert_ids_TK,
-                num_experts=num_experts,
-                group=comm_group,
-                comm_buffer=comm_buffer,
-                expert_id_offset=None,
-                m_multiple_of=routing_m_multiple,
-                dispatch_stride_bytes=dispatch_stride_bytes,
-                bwd_dispatch_stride_bytes=x_TD.shape[1] * x_TD.element_size(),
-                generate_bwd_gather_ptrs=save_for_backward,
-                use_low_latency=inference_mode,
-                max_num_recv_tokens=model_config.max_recv_tokens,
-                pointer_capacity_multiple_of=(
-                    DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
-                    if inference_mode and blockscaled_cfg.mega
-                    else 1
-                ),
-                counter_workspaces=() if mega_counters is None else (mega_counters,),
-            )
+            if blockscaled_cfg.helion:
+                from ._helion.blockscaled import route
+
+                routing = route(
+                    topk_expert_ids_TK,
+                    comm_buffer,
+                    comm_group,
+                    num_local_experts,
+                    hidden_dim * 2,
+                    hidden_dim * 2,
+                    model_config.max_recv_tokens,
+                    gradients=save_for_backward,
+                )
+            else:
+                routing = dist_dispatch_routing(
+                    tokens=x_TD,
+                    expert_ids=topk_expert_ids_TK,
+                    num_experts=num_experts,
+                    group=comm_group,
+                    comm_buffer=comm_buffer,
+                    expert_id_offset=None,
+                    m_multiple_of=routing_m_multiple,
+                    dispatch_stride_bytes=dispatch_stride_bytes,
+                    bwd_dispatch_stride_bytes=x_TD.shape[1] * x_TD.element_size(),
+                    generate_bwd_gather_ptrs=save_for_backward,
+                    use_low_latency=inference_mode,
+                    max_num_recv_tokens=model_config.max_recv_tokens,
+                    pointer_capacity_multiple_of=(
+                        DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
+                        if inference_mode and blockscaled_cfg.mega
+                        else 1
+                    ),
+                    counter_workspaces=()
+                    if mega_counters is None
+                    else (mega_counters,),
+                )
 
             num_tokens_per_local_expert_E = routing.num_tokens_per_local_experts
             dispatch_bwd_gather_ptrs = routing.bwd_gather_ptrs
@@ -1789,7 +1860,39 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         and forward_plan.blockscaled is not None
                     )
                     blockscaled_forward_plan = forward_plan.blockscaled
-                if blockscaled_cfg.mega:
+                if blockscaled_cfg.helion:
+                    from ._helion import gate_options
+                    from ._helion.mxfp8_training import Experts
+
+                    assert blockscaled_forward_plan is not None
+                    places = (routing.expert_offsets, routing.placement)
+                    training = Experts(
+                        num_tokens_per_local_expert_E,
+                        routing.expert_offsets,
+                        routing.route_codes,
+                        routing.inverse_owners,
+                        activation_buffer.buffer,
+                        capacity_rows,
+                        routing_world_size,
+                        gate_options(
+                            activation,
+                            swiglu_alpha,
+                            swiglu_limit,
+                            situ_glu_gate_beta,
+                            situ_glu_up_beta,
+                        ),
+                        blockscaled_cfg.helion_factors,
+                    )
+                    h3_MD = training.forward(
+                        w13_handle.blockscaled,
+                        w2_handle.blockscaled,
+                        dispatch_fwd_gather_ptrs,
+                        combine_buffer,
+                        blockscaled_forward_plan.dispatch_offsets,
+                        blockscaled_forward_plan.combine_offsets,
+                        atom_rows=None if save_for_backward else routing.atom_rows,
+                    )
+                elif blockscaled_cfg.mega:
                     mega_result = (
                         dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_dispatch_combine(
                             w13=w13_handle.blockscaled.w_q_fprop,
@@ -2020,6 +2123,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 forward_plan.blockscaled.recompute_condition,
                 postprocess_context,
                 forward_plan.activation_slot_id_1,
+                *(places if blockscaled_cfg.helion else ()),
             )
 
         return output_TD
@@ -2126,6 +2230,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
             recompute_condition,
             postprocess_context,
             activation_slot_id_1,
+            *places,
         ) = ctx.saved_tensors
 
         # 2. Recreate callback-owned compute views before restoring or rebuilding
@@ -2239,7 +2344,47 @@ class _BlockScaledAutograd(torch.autograd.Function):
             if blockscaled_cfg is not None:
                 assert backward_plan.blockscaled is not None
                 capacity_rows = model_config.max_recv_tokens
-                if blockscaled_cfg.mega:
+                if blockscaled_cfg.helion:
+                    from ._helion import gate_options
+                    from ._helion.mxfp8_training import Experts
+
+                    edges, placement = places
+                    slots = topk_expert_ids_TK.numel()
+                    codes = placement[: -2 * slots].view(
+                        num_tokens_per_local_expert_E.numel(), -1
+                    )
+                    owners = placement[-2 * slots :].view(2, slots)
+                    training = Experts(
+                        num_tokens_per_local_expert_E,
+                        edges,
+                        codes,
+                        owners,
+                        activation_buffer.buffer,
+                        capacity_rows,
+                        dist.get_world_size(ctx.comm_group),
+                        gate_options(
+                            activation,
+                            swiglu_alpha,
+                            swiglu_limit,
+                            situ_glu_gate_beta,
+                            situ_glu_up_beta,
+                        ),
+                        blockscaled_cfg.helion_factors,
+                        # Preserve the established write ordering for external destinations.
+                        wgrad_stream=blockscaled_cfg.helion_wgrad_stream
+                        if wgrad_destinations is None
+                        else None,
+                    )
+                    h3_saved = training.forward(
+                        w13_handle.blockscaled,
+                        w2_handle.blockscaled,
+                        dispatch_fwd_gather_ptrs,
+                        combine_buffer,
+                        backward_plan.blockscaled.recompute_dispatch_offsets,
+                        backward_plan.blockscaled.recompute_combine_offsets,
+                        condition=conditional_recompute,
+                    )
+                elif blockscaled_cfg.mega:
                     h3_saved = dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_dispatch_combine(
                         w13=w13_handle.blockscaled.w_q_fprop,
                         w13_scale=w13_handle.blockscaled.w_scale_fprop,
@@ -2393,7 +2538,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 if wgrad_destinations is None
                 else wgrad_destinations[1].accumulate
             )
-            fused_dgrad_wgrad = blockscaled_cfg.mega
+            fused_dgrad_wgrad = blockscaled_cfg.mega or blockscaled_cfg.helion
             if fused_dgrad_wgrad and w2_wgrad_out is None:
                 w2_wgrad_out = _allocate_wgrad_output(
                     weight_compute=w2_compute_EDF,
@@ -2406,7 +2551,16 @@ class _BlockScaledAutograd(torch.autograd.Function):
             if blockscaled_cfg is not None:
                 assert backward_plan.blockscaled is not None
                 capacity_rows = model_config.max_recv_tokens
-                if blockscaled_cfg.mega:
+                if blockscaled_cfg.helion:
+                    grad_w2_EDF, grad_h2_EMF = training.backward_w2(
+                        w2_handle.blockscaled,
+                        combine_scatter_ptrs,
+                        backward_plan.blockscaled.fc2_wgrad_offsets,
+                        w2_wgrad_out,
+                        w2_output_accum,
+                        ctx.wgrad_output_dtype,
+                    )
+                elif blockscaled_cfg.mega:
                     h2_col_quant = _async_blockscaled_col_quant_placeholder(
                         activation_buffer.buffer,
                         rows=capacity_rows,
@@ -2467,7 +2621,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     output_dtype=ctx.wgrad_output_dtype,
                 )
 
-            if not blockscaled_cfg.mega:
+            if not fused_dgrad_wgrad:
                 assert backward_plan.blockscaled is not None
                 grad_w2_EDF = _async_blockscaled_wgrad(
                     activation_offsets=backward_plan.blockscaled.fc2_wgrad_offsets,
@@ -2519,7 +2673,19 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     (capacity_rows, 2 * intermediate_dim),
                     model_config.dtype,
                 )
-                if blockscaled_cfg.mega:
+                if blockscaled_cfg.helion:
+                    grad_w13_EFD, grad_x_gathered = training.backward_w13(
+                        w13_handle.blockscaled,
+                        grad_h2_EMF,
+                        backward_plan.blockscaled.fc13_dgrad_offsets,
+                        backward_plan.blockscaled.fc13_wgrad_offsets,
+                        dispatch_buffer,
+                        w13_wgrad_out,
+                        w13_output_accum,
+                        ctx.wgrad_output_dtype,
+                    )
+                    grad_x_gathered = grad_x_gathered[:num_tokens]
+                elif blockscaled_cfg.mega:
                     x_col_quant = _async_blockscaled_col_quant_placeholder(
                         activation_buffer.buffer,
                         rows=capacity_rows,
@@ -2595,7 +2761,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     output_dtype=ctx.wgrad_output_dtype,
                 )
 
-            if not blockscaled_cfg.mega:
+            if not fused_dgrad_wgrad:
                 assert backward_plan.blockscaled is not None
                 grad_w13_EFD = _async_blockscaled_wgrad(
                     activation_offsets=backward_plan.blockscaled.fc13_wgrad_offsets,
@@ -2792,9 +2958,9 @@ def _run_blockscaled_eager(
             WGRAD into the standard parameter gradient.
         wgrad_parameter_owners: Optional outer W13 and W2 parameters whose
             gradient fields own local-view WGRAD results.
-        wgrad_destination_fn: Optional integration-owned WGRAD destination
-            resolver. The callback owns the result and suppresses the matching
-            autograd weight gradient.
+        wgrad_destination_fn: Optional eager resolver for caller-owned W13 and
+            W2 gradient storage. Autograd receives ``None`` for each supplied
+            weight-gradient destination.
 
     Returns:
         Output tensor of shape [num_tokens, hidden_dim]
@@ -2879,6 +3045,8 @@ def _run_blockscaled_eager(
         topk_scores_TK=topk_scores_TK,
         inference_mode=inference_mode,
         zero_out_padded_callback_inputs=zero_out_padded_callback_inputs,
+        helion_inference_reducer=blockscaled_cfg.helion
+        and blockscaled_cfg.format == BlockScaledFormat.MXFP8_E4M3,
     )
     _validate_fused_blockscaled_mode(
         blockscaled_cfg,
@@ -3083,8 +3251,9 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
         weight: Grouped native expert weight.
         config: Block-scaled execution policy.
         inference: Whether the prepared result may omit DGRAD operands.
-        fuse_swiglu: Prepare interleaved W13 qdata/scales for Mega inference
-            only. W2 and training retain their canonical row order.
+        fuse_swiglu: Use a Mega inference policy to prepare interleaved W13
+            qdata/scales. Native Mega and both supported Helion inference
+            pipelines can consume them. W2 and training retain canonical row order.
         weight_block_size: Optional MXFP8 inference quantization grain. None
             preserves 1x32 inference and 32x32 training defaults.
         out: Optional MXFP8 training storage to refill for the same shape and
@@ -3124,6 +3293,7 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             raise ValueError("out must contain MXFP8 DGRAD operands")
         if out.source.shape != weight.shape or out.source.dtype != weight.dtype:
             raise ValueError("out source shape and dtype must match weight")
+        out._validate_device(weight.device)
         with torch.no_grad():
             qdata, fprop_scale, dgrad_scale = _prepare_mxfp8_weight_op(weight)
             out.fprop_data.copy_(qdata)
@@ -3279,9 +3449,14 @@ def _blockscaled_compute_config(
     blockscaled_cfg = _BlockscaledConfig(
         format=_kernel_block_scaled_format(policy.format),
         fast_math=policy.fast_math,
-        mega=policy.pipeline == "mega",
-        static_inference_storage=context.config.inference
+        mega=policy.pipeline == "mega"
+        and (context.config.inference or context.config.backend != "helion"),
+        static_inference_storage=context.config.backend == "native"
+        and context.config.inference
         and context.config.vmm is None,
+        helion=context.config.backend == "helion",
+        helion_factors=context._helion_factors,
+        helion_wgrad_stream=context._helion_wgrad_stream,
     )
     config = (
         None
@@ -3307,7 +3482,7 @@ def _pack_block_scaled_backward_state(
         format: Active block-scaled format.
 
     Returns:
-        Twenty-one graph-visible tensors consumed by the backward operation.
+        The fixed common state and optional Helion route-placement tensors.
     """
     weights = (
         *_forward_weight_state(
@@ -3342,6 +3517,7 @@ def _pack_block_scaled_backward_state(
         saved[_FORWARD_ACTIVATION_OFFSETS],
         saved[_FORWARD_RECOMPUTE_CONDITION],
         postprocess_context,
+        *saved[_ASYNC_FORWARD_SAVED_TENSOR_COUNT:],
     ):
         assert tensor is not None
         state.append(tensor)
@@ -3423,7 +3599,17 @@ def _block_scaled_forward_metadata(
             else x_TD.new_empty(0)
         ),
     )
-    return [*weights, *routing, *planner]
+    placement = ()
+    if context.config.backend == "helion":
+        rows = (min(pointer_count, world_size * x_TD.size(0)) + 127) // 128 * 128
+        placement = (
+            integer((local_experts + 1,), dtype=torch.int64),
+            integer(
+                (local_experts * rows + 2 * topk_expert_ids_TK.numel(),),
+                dtype=torch.int32,
+            ),
+        )
+    return [*weights, *routing, *planner, *placement]
 
 
 def _run_async_forward(
@@ -3467,9 +3653,13 @@ def _run_async_forward(
     assert activation_buffer is not None
     blockscaled_cfg, config = _blockscaled_compute_config(context)
     if interleaved_fc13 and (
-        not context.config.inference or not blockscaled_cfg.mega or save_for_backward
+        not context.config.inference
+        or not (blockscaled_cfg.mega or blockscaled_cfg.helion)
+        or save_for_backward
     ):
-        raise ValueError("interleaved W13 requires forward-only Mega inference")
+        raise ValueError(
+            "interleaved W13 requires Helion inference or native Mega inference"
+        )
     blockscaled_cfg = replace(
         blockscaled_cfg,
         interleaved_fc13=interleaved_fc13,
@@ -3624,6 +3814,9 @@ def _block_scaled_forward_op(
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
         inference_mode=context.config.inference,
+        helion_inference_reducer=context.config.backend == "helion"
+        and context.config.block_scaled is not None
+        and context.config.block_scaled.format == BlockScaledFormat.MXFP8_E4M3,
     )
     # Registered-op inference launches its kernel chain with PDL (kernels/pdl.py),
     # as the BF16 op does. The PDL-capable Triton kernels overlap their launch.
@@ -3666,7 +3859,8 @@ def _block_scaled_forward_op(
     # 3. Pack the eager autograd state into a fixed tensor-only schema so
     # tracing, activation checkpointing, and CUDA graphs preserve its topology.
     saved = kernel_ctx.saved_tensors
-    if len(saved) != _ASYNC_FORWARD_SAVED_TENSOR_COUNT:
+    extra = _HELION_ROUTE_TENSOR_COUNT if context.config.backend == "helion" else 0
+    if len(saved) != _ASYNC_FORWARD_SAVED_TENSOR_COUNT + extra:
         raise RuntimeError(
             f"async block-scaled forward produced {len(saved)} saved tensors"
         )
@@ -3799,7 +3993,7 @@ def _run_block_scaled_registered_backward(
         w2_EDF: Logical or quantized down-projection expert weight.
         topk_expert_ids_TK: Routed expert IDs with shape ``[T, K]``.
         topk_scores_TK: Routing weights with shape ``[T, K]``.
-        state: Twenty-one tensors returned by the forward operation.
+        state: Common backward state and any backend-specific route placement.
         rmsnorm_enabled: Whether fused post-expert RMSNorm is selected.
         rmsnorm_eps: RMSNorm epsilon.
         rmsnorm_norm_output_dtype: Normalized route-output dtype.
@@ -3818,11 +4012,12 @@ def _run_block_scaled_registered_backward(
     Raises:
         RuntimeError: If the forward-state schema is invalid.
     """
-    if len(state) != _BACKWARD_STATE_TENSOR_COUNT:
+    context = _get_context(context_id)
+    extra = _HELION_ROUTE_TENSOR_COUNT if context.config.backend == "helion" else 0
+    if len(state) != _BACKWARD_STATE_TENSOR_COUNT + extra:
         raise RuntimeError(f"block-scaled backward received {len(state)} tensors")
     # 1. Recover process-local policy and unpack the fixed tensor schema emitted
     # by the registered forward operation.
-    context = _get_context(context_id)
     policy = context.config.block_scaled
     activation_buffer = context.activation_buffer
     assert policy is not None and activation_buffer is not None
@@ -3927,6 +4122,7 @@ def _run_block_scaled_registered_backward(
         recompute_condition,
         _optional_state(postprocess_context),
         offsets[9],
+        *state[_BACKWARD_STATE_TENSOR_COUNT:],
     )
     # 3. Delegate to the single backward implementation and expose only the
     # four public autograd gradients from its full positional result.
@@ -4531,7 +4727,11 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
         raise ValueError("interleaved prepared W13 cannot be used as W2")
     if interleaved_fc13 and (save_for_backward or not context.config.inference):
         raise ValueError("interleaved W13 requires an inference-only context")
-    if interleaved_fc13 and policy.pipeline != "mega":
+    if (
+        interleaved_fc13
+        and policy.pipeline != "mega"
+        and context.config.backend == "native"
+    ):
         raise ValueError("interleaved W13 requires the Mega inference pipeline")
     source_w13_EFD = prepared_w13.source if prepared_w13 is not None else w13_weight
     source_w2_EDF = prepared_w2.source if prepared_w2 is not None else w2_weight
@@ -4556,30 +4756,12 @@ def _run_blockscaled(  # noqa: C901 -- validate and dispatch one public executio
 
         materializer = materialize
 
-    def prepared_tensors(
-        weight: PreparedWeight | None,
-    ) -> tuple[torch.Tensor | None, ...]:
-        """Flatten one optional public prepared-weight object.
-
-        Args:
-            weight: Optional prepared grouped weight.
-
-        Returns:
-            Six optional kernel operands: FPROP data/scales, optional DGRAD
-            data/scales, and optional global scale/inverse.
-        """
+    prepared: list[torch.Tensor | None] = []
+    for weight in (prepared_w13, prepared_w2):
         if weight is None:
-            return (None, None, None, None, None, None)
-        return (
-            weight.fprop_data,
-            weight.fprop_scale,
-            weight.dgrad_data,
-            weight.dgrad_scale,
-            weight.global_scale,
-            weight.global_scale_inv,
-        )
-
-    prepared = [*prepared_tensors(prepared_w13), *prepared_tensors(prepared_w2)]
+            prepared.extend([None] * _PREPARED_WEIGHT_OPERAND_COUNT)
+        else:
+            prepared.extend(weight._operands())
     tracing = torch.compiler.is_compiling() or _get_current_dispatch_mode() is not None
     if not options.requires_eager:
         rmsnorm_args = _registered_rmsnorm_args(options.experts_output_postprocess)
