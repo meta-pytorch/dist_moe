@@ -330,3 +330,35 @@ saved independently of this activation decision unless the caller supplies
 prepared operands.
 
 The synchronous block-scaled implementation is not part of the public runtime.
+
+## SM 10.7 inference
+
+Eligible MXFP8 forward tiles use K=64 per instruction with two 32-element scale groups per operand. The scale copy broadcasts each shared scale row across four TMEM datapath groups, and the MMA consumes the scale fragment paired with its operand. See the [SM 10.7 grouped inference measurements](sm107_inference_benchmark.md) for tile eligibility, resource limits, and measured stage depths.
+
+For staged inference with expert width F >= 3,072, eligible swapped two-CTA W13 and W2 tiles use two M atoms in a 512 × 256 × 128 tile. The operand stages are sized for the 227 KiB shared-memory budget.
+
+## SM 10.7 backward
+
+Eligible MXFP8 E4M3 DGRAD and WGRAD tiles use two K=64 instructions per K=128 mainloop iteration. DGRAD reads transposed expert weights. WGRAD reduces over the routed rows for each expert. Both use independent TMEM accumulator slots and the existing blocked scales with one scale per 32 elements.
+
+In staged training, eligible fused dispatch and combine DGRAD kernels use the same two-M-atom tile as forward. Both size their operand stages for the 227 KiB shared-memory budget. Standalone WGRAD uses one M atom, static scheduling over the fixed-size expert weight matrices, a full-width epilogue and two output stages. The Mega pipeline runs DGRAD and WGRAD in the same kernel and uses five operand stages, two output stages and two epilogue subtiles on the wide-K path. Mega retains its prior instruction and pipeline settings when the routed row capacity averages at least 1,024 per local expert. The wide-K variants regressed on several of those shapes. These settings apply to automatic selection for eligible tiles.
+
+The [backward benchmark](../benchmarks/mxfp8_backward.py) times CUDA graph replay of the complete backward through the public training API, including activation and routing-score gradients and both expert weight gradients. Each untimed forward populates the saved activations for its backward. Fixed balanced routes assign 12,288 rows per rank from 2,048 input tokens with top-6 routing and hidden size 7168. A single GPU models 384 divided by EP local experts, so the timings exclude inter-GPU traffic. Each reported latency is the median of five ten-replay windows after warmup.
+
+```sh
+python -m benchmarks.mxfp8_backward --pipeline staged --ep 8 16 32 64 --width 1536 3072 6144
+python -m benchmarks.mxfp8_backward --pipeline mega --ep 8 16 32 64 --width 1536 3072 6144
+```
+
+The [per-shape timings](../benchmarks/results/sm107/mxfp8-backward.csv) compare the SM 10.7 backward kernels against revision `56571c7` on the same GPU for each pipeline. The measurements used a 212-SM device, PyTorch 2.15.0a0, CUDA 13.5 and CUTLASS DSL 4.8.0. The minimum and maximum columns are the range across the five timed windows.
+
+### Forward and backward together
+
+Training forward uses K=64 for eligible automatically selected SM 10.7 MXFP8 E4M3 tiles in both the staged and Mega pipelines. Staged training selects two M atoms for eligible W13 and W2 projections at every expert width, including forward recomputation. Training forward writes the activations and column-quantized operands requested by the backward policy. Backward uses the DGRAD and WGRAD selection described above.
+
+Pass `--include-forward` to time one forward and its backward inside the same CUDA event interval. The [training timings](../benchmarks/results/sm107/mxfp8-training.csv) compare three full-pass measurements on the same GPU for each shape and pipeline. The baseline is revision `b76e0e0`, the backward-only optimization is revision `2af4e58`, and the combined optimization adds K=64 in training forward. The final column records a separate trial with the inference prefill stage depth. All columns use the same balanced single-rank workload.
+
+```sh
+python -m benchmarks.mxfp8_backward --include-forward --pipeline staged --ep 8 16 32 64 --width 1536 3072 6144
+python -m benchmarks.mxfp8_backward --include-forward --pipeline mega --ep 8 16 32 64 --width 1536 3072 6144
+```
