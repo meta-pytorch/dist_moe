@@ -52,7 +52,12 @@ accumulation window.
 The public path keeps ordinary PyTorch gradient ownership. Before either WGRAD
 kernel launches, Dist-MoE resolves the current gradients for both expert
 parameters. Each destination must be a contiguous local tensor with the
-expected shape, dtype, and device.
+expected shape, dtype, and device. For in-place accumulation, the parameter
+and its gradient must be contiguous and follow the same element order as
+the compute weight. The native BF16 kernel requires 128-byte alignment.
+If either output starts at a misaligned address, backward raises
+`RuntimeError` before writing either gradient. This also applies to
+destinations supplied by `wgrad_destination_fn`.
 
 For ordinary tensors and views, Dist-MoE follows the view base to the leaf that
 owns `.grad`. When a local compute tensor is a view of a distributed parameter,
