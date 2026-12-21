@@ -3218,6 +3218,7 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
     fuse_swiglu: bool = False,
     weight_block_size: Literal["1x32", "32x32"] | None = None,
     out: PreparedWeight | None = None,
+    die_split: bool = False,
 ) -> PreparedWeight:
     """Prepare caller-owned FPROP and DGRAD operands for async DistMoE.
 
@@ -3231,13 +3232,17 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             preserves 1x32 inference and 32x32 training defaults.
         out: Optional MXFP8 training storage to refill for the same shape and
             format. Refill is unavailable for inference and NVFP4.
+        die_split: Allocate new MXFP8 training operands with experts
+            ``[0, E/2)`` in die 0's memory and the rest in die 1's; see
+            :func:`dist_moe.prepare_block_scaled_weight`. Refill ignores it.
 
     Returns:
         Prepared weight accepted by :func:`_run_blockscaled`.
 
     Raises:
-        ValueError: If weight metadata, inference layout, or ``out`` violates
-            the selected format or MXFP8 training refill contract.
+        ValueError: If weight metadata, inference layout, ``out`` or
+            ``die_split`` violates the selected format or MXFP8 training
+            contract.
     """
     from ._execution import PreparedWeight
 
@@ -3247,6 +3252,8 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             raise ValueError("weight_block_size must be '1x32' or '32x32'")
         if not inference or kernel_format != BlockScaledFormat.MXFP8_E4M3:
             raise ValueError("weight_block_size is only supported for MXFP8 inference")
+    if die_split and (inference or kernel_format != BlockScaledFormat.MXFP8_E4M3):
+        raise ValueError("die_split supports MXFP8 training weights")
     if weight.ndim != 3 or weight.dtype != torch.bfloat16:
         raise ValueError("weight must be grouped BF16 with shape [E, N, K]")
     if not weight.is_cuda or not weight.is_contiguous():
@@ -3294,6 +3301,10 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             interleaved_fc13=fuse_swiglu,
         )
     if kernel_format is BlockScaledFormat.MXFP8_E4M3:
+        if die_split:
+            prepared = _prepare_die_split_mxfp8_weight(weight, config)
+            if prepared is not None:
+                return prepared
         with torch.no_grad():
             qdata, scale_fprop, scale_dgrad = _prepare_mxfp8_weight_op(
                 weight,
@@ -3312,6 +3323,54 @@ def _prepare_blockscaled_weight(  # noqa: C901 -- preparation modes share one ow
             interleaved_fc13=fuse_swiglu,
         )
     raise ValueError(f"unsupported prepared-weight format: {config.format}")
+
+
+def _prepare_die_split_mxfp8_weight(
+    weight: torch.Tensor, config: BlockScaledConfig
+) -> PreparedWeight | None:
+    """Prepare MXFP8 training operands directly in die-split memory.
+
+    The qdata and both scale layouts share one allocation in which each
+    tensor's experts ``[0, E/2)`` sit in die 0's memory and the rest in die
+    1's. The quantize kernel writes there directly; nothing is copied.
+
+    Args:
+        weight: Grouped BF16 expert weight.
+        config: Block-scaled execution policy.
+
+    Returns:
+        The prepared weight, or None when the GPU does not have two dies or
+        the weight is too small to split (the caller then prepares it
+        normally).
+    """
+    from ._die_placement import empty_die_split
+    from ._execution import PreparedWeight
+
+    _validate_mxfp8_weight_shape(weight)
+    qdata_shape, fprop_shape, dgrad_shape = _mxfp8_operand_shapes(weight)
+    placed = empty_die_split(
+        [
+            (qdata_shape, torch.float8_e4m3fn),
+            (fprop_shape, torch.float8_e8m0fnu),
+            (dgrad_shape, torch.float8_e8m0fnu),
+        ],
+        groups=weight.shape[0],
+        device=weight.device,
+    )
+    if placed is None:
+        return None
+    (qdata, fprop_scale, dgrad_scale), pool = placed
+    with torch.no_grad():
+        _prepare_mxfp8_weight_into_op(weight, qdata, fprop_scale, dgrad_scale)
+    return PreparedWeight._create(
+        source=weight,
+        format=config.format,
+        fprop_data=qdata,
+        fprop_scale=fprop_scale,
+        dgrad_data=qdata,
+        dgrad_scale=dgrad_scale,
+        die_pool=pool,
+    )
 
 
 def _empty_private_state(reference: torch.Tensor) -> torch.Tensor:

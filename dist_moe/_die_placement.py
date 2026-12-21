@@ -26,7 +26,10 @@ die that works on it:
 Pairs hold the row slot (x, h2, grad_h3 and dxy rows), its scale factors,
 grad_h2, a recomputed h1 and, when every activation slot holds one MoE layer,
 the saved h1. Column copies, saved h3 and slot inputs stay in ordinary memory.
-Expert weights are not placed: they stay where the caller put them.
+Expert weights are placed only on request:
+``prepare_block_scaled_weight(..., die_split=True)`` allocates the prepared
+MXFP8 qdata and scales with experts ``[0, E/2)`` on die 0 and the rest on die 1
+(``empty_die_split``).
 
 Every pair holds the device scratch capacity (``Config.device_scratch_capacity_factor``).
 With host-backed scratch (``Config.vmm``) a pinned host section sits between
@@ -40,6 +43,7 @@ die-local; the next call that fits uses the pairs again.
 import dataclasses
 import functools
 import logging
+import math
 import threading
 from typing import Any, Callable
 
@@ -480,3 +484,105 @@ def allocate_buffer(
         with torch.cuda.use_mem_pool(pool):
             buffer = torch.empty(layout.total_bytes, dtype=torch.uint8, device=device)
     return buffer, pool
+
+
+# ---------------------------------------------------------------------------
+# Expert weights
+# ---------------------------------------------------------------------------
+
+# Below this many bytes in all, operands stay in ordinary memory: PyTorch backs
+# a pool request under 10 MiB with a 20 MiB segment, and so little weight data
+# gains nothing from placement.
+MIN_DIE_SPLIT_BYTES = 16 << 20
+
+
+def die_split_layout(
+    sizes: list[int], groups: int, granule: int
+) -> tuple[list[tuple[int, str]], list[int], int]:
+    """Lay out expert-major tensors so each one's first half of groups is on die 0.
+
+    Every tensor gets a die-0 section and then a die-1 section, both whole
+    granules, and starts where its groups ``[0, groups // 2)`` end exactly at
+    the boundary between the two.
+
+    Args:
+        sizes: Byte size of each tensor; each a multiple of ``groups``.
+        groups: Number of experts (equal-sized leading slices) per tensor.
+        granule: Die allocation granularity.
+
+    Returns:
+        ``(size, "die0" | "die1")`` sections in address order, each tensor's
+        byte offset in the allocation, and the allocation's total bytes.
+
+    Raises:
+        ValueError: If there are fewer than two groups or a size is not a
+            multiple of ``groups``.
+    """
+    if groups < 2:
+        raise ValueError("die split needs at least two groups")
+    sections: list[tuple[int, str]] = []
+    offsets: list[int] = []
+    base = 0
+    for nbytes in sizes:
+        if nbytes <= 0 or nbytes % groups:
+            raise ValueError(f"{nbytes} bytes do not split into {groups} groups")
+        first = (groups // 2) * (nbytes // groups)
+        die0 = _ceil(first, granule)
+        die1 = _ceil(nbytes - first, granule)
+        sections += [(die0, "die0"), (die1, "die1")]
+        offsets.append(base + die0 - first)
+        base += die0 + die1
+    return sections, offsets, base
+
+
+def empty_die_split(
+    specs: list[tuple[tuple[int, ...], torch.dtype]],
+    groups: int,
+    device: torch.device,
+) -> tuple[list[torch.Tensor], Any] | None:
+    """Allocate expert-major tensors with groups ``[0, groups // 2)`` on die 0.
+
+    The tensors share one allocation from a new memory pool, laid out by
+    ``die_split_layout``. Their contents are uninitialized. Keep the pool
+    for as long as the tensors: its memory goes back to the driver once the
+    pool and the tensors are gone.
+
+    Args:
+        specs: ``(shape, dtype)`` of each tensor; dimension 0 of each is a
+            multiple of ``groups`` and holds the groups in order.
+        groups: Number of experts per tensor.
+        device: CUDA device.
+
+    Returns:
+        The tensors and the pool that owns their memory, or None (nothing
+        allocated) on a GPU without two dies, with fewer than two groups, or
+        when the tensors hold fewer than ``MIN_DIE_SPLIT_BYTES`` in all.
+    """
+    from ._vmm import (
+        configured_vmm_pool,
+        die_allocation_granularity,
+        Location,
+        SectionSpec,
+    )
+
+    sizes = [math.prod(shape) * dtype.itemsize for shape, dtype in specs]
+    if (
+        groups < 2
+        or sum(sizes) < MIN_DIE_SPLIT_BYTES
+        or locality_domain_count(device.index) != 2
+    ):
+        return None
+    sections, offsets, total = die_split_layout(
+        sizes, groups, die_allocation_granularity(device.index)
+    )
+    kinds = {"die0": Location.DIE0, "die1": Location.DIE1}
+    with configured_vmm_pool(
+        [SectionSpec(size, kinds[kind]) for size, kind in sections]
+    ) as pool:
+        with torch.cuda.use_mem_pool(pool, device=device):
+            buffer = torch.empty(total, dtype=torch.uint8, device=device)
+    tensors = [
+        buffer[offset : offset + nbytes].view(dtype).view(shape)
+        for (shape, dtype), offset, nbytes in zip(specs, offsets, sizes)
+    ]
+    return tensors, pool

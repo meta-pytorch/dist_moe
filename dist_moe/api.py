@@ -4594,6 +4594,7 @@ def prepare_block_scaled_weight(
     fuse_swiglu: bool = False,
     weight_block_size: Literal["1x32", "32x32"] | None = None,
     out: PreparedWeight | None = None,
+    die_split: bool = False,
 ) -> PreparedWeight:
     """Prepare caller-owned block-scaled FPROP and DGRAD operands.
 
@@ -4625,13 +4626,23 @@ def prepare_block_scaled_weight(
             weight, shape, format, and device. Refill preserves the identical
             storage tensors and returns a prepared wrapper associated with
             ``weight``. It is unavailable for inference and NVFP4.
+        die_split: Experimental. On a GPU with two dies (locality domains),
+            allocate the new MXFP8 training qdata and both scale layouts with
+            experts ``[0, E/2)`` in die 0's memory and the rest in die 1's,
+            and quantize directly into them. This pays off with
+            ``Config(die_placement=True)``, whose kernels run each call's
+            leading experts on die 0's SMs. A GPU with one die, or a weight under
+            16 MiB of operands, gets ordinary memory. With ``out``, refill
+            writes into ``out``'s existing memory and ``die_split`` has no
+            effect. MXFP8 training only.
 
     Returns:
         Prepared weight accepted by :func:`routed_experts`.
 
     Raises:
-        ValueError: If ``weight`` or ``out`` violates the selected format,
-            shape, dtype, device, contiguity, inference, or refill contract.
+        ValueError: If ``weight``, ``out`` or ``die_split`` violates the
+            selected format, shape, dtype, device, contiguity, inference, or
+            refill contract.
     """
     from ._blockscaled import _prepare_blockscaled_weight as prepare
 
@@ -4642,4 +4653,5 @@ def prepare_block_scaled_weight(
         fuse_swiglu=fuse_swiglu,
         weight_block_size=weight_block_size,
         out=out,
+        die_split=die_split,
     )
