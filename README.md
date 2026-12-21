@@ -33,8 +33,9 @@ graph-stable PyTorch operations needed to execute routed experts.
 | MXFP8 E4M3 | Staged or Mega | Yes | Yes |
 | NVFP4 | Staged or Mega | No | Yes |
 
-All supported modes work with non-strict `make_fx`, CUDA graphs, and optional
-VMM host-backed scratch. Training modes include forward and backward.
+All supported modes work with non-strict `make_fx` and CUDA graphs. Training
+modes include forward and backward. The native backend also supports
+[optional VMM host-backed scratch](docs/vmm.md). Helion requires device-resident scratch.
 
 The package also supports prepared MXFP8 and NVFP4 weights, device-selected
 activation slots, plain and clamped SwiGLU, BF16 and MXFP8 E4M3 SiTU-GLU,
@@ -80,6 +81,25 @@ The initial release is validated with this runtime:
 The PyTorch wheel runtime and the toolkit used for JIT compilation are separate
 compatibility requirements. Importing `dist_moe` does not initialize CUDA or a
 process group, but execution has no CPU fallback.
+
+### Helion BF16 experts
+
+Install `dist-moe[helion]` to use Helion 1.6.4 or newer. Set
+`backend="helion"` on `dist_moe.Config` for training, or also set
+`inference=True` for inference. The default backend is `"native"`.
+Helion rejects plans that require physical VMM host spill.
+
+With Helion 1.6.4, use `backend="native"` if clamped SwiGLU inputs can
+contain NaNs. BF16 backward in that release can return a nonzero up
+gradient for a NaN up input.
+
+The Helion BF16 path takes ordinary contiguous expert weights. It requires
+SM100 or SM103, a hidden dimension divisible by 256, and an intermediate
+dimension divisible by 128. Use the default SM count and GEMM preset. The
+Helion gate supports SwiGLU, clamped SwiGLU, and SiTU-GLU. Clip statistics
+are available in training. Training uses the same registered autograd,
+activation slots, recomputation, and gradient ownership as native BF16.
+See [BF16 execution](docs/bf16_execution.md).
 
 ### Verify the installation
 
@@ -273,10 +293,12 @@ That failure terminates the distributed iteration and invalidates the CUDA
 execution context; it is not a recoverable Python input error.
 
 Padding remains part of the physical `T` rows. Set an inactive route's expert
-ID to `-1` and its score to zero. Dist-MoE excludes that route from routing,
-communication, scratch demand, expert computation, output, and gradients. A
-row whose `K` IDs are all `-1` therefore produces an exact zero row while the
-returned tensor remains `[T, D]`; mixed valid and inactive routes are allowed.
+ID to `-1` and its score to zero. Dist-MoE skips that route when counting expert
+rows, allocating route scratch, and computing outputs and gradients. A row
+whose `K` IDs are all `-1` produces an exact zero row in the `[T, D]` output.
+A token may have both valid and inactive routes. Native expert communication
+skips the inactive routes' payloads. Some Helion paths stage the entire peer
+input buffer, including padded token rows.
 Values outside `[-1, num_experts)` violate the caller contract. For integration
 debugging, `ExecutionOptions(validate_expert_ids=True)` checks that range in
 fused training publication or before native inference publication, and

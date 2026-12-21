@@ -140,10 +140,13 @@ def copy_routing_and_dispatch(
     routing_token_count_1: torch.Tensor,
     num_experts: int,
     validate_expert_ids: bool,
+    peer_routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+    peer_input_TD: torch.Tensor | None = None,
 ) -> None:
     """Publish actual T, routing IDs, and dense dispatch input in one launch.
 
     With ``x=None`` and ``dispatch=None``, it publishes only T and the routing IDs.
+    The optional peer views receive the same header, valid IDs and input rows.
     """
     if (x is None) != (dispatch is None):
         raise ValueError(
@@ -166,6 +169,20 @@ def copy_routing_and_dispatch(
         routing_token_count_1=routing_token_count_1,
         device=x.device,
     )
+    if peer_input_TD is not None and (
+        peer_input_TD[: x.size(0)].shape != x.shape
+        or peer_input_TD.dtype != x.dtype
+        or peer_input_TD.device != x.device
+        or not peer_input_TD.is_contiguous()
+    ):
+        raise ValueError("Peer input window must match the dispatch rows")
+    if peer_routes is not None:
+        _validate_routing_publication(
+            expert_ids=expert_ids,
+            routing=peer_routes[1],
+            routing_token_count_1=peer_routes[0],
+            device=x.device,
+        )
     if dispatch.device != x.device:
         raise ValueError("dispatch must be on the input device")
     num_elements = max(x.numel(), expert_ids.numel())
@@ -195,6 +212,9 @@ def copy_routing_and_dispatch(
         num_stages=_COPY_NUM_STAGES,
         NUM_EXPERTS=num_experts,
         VALIDATE_EXPERT_IDS=validate_expert_ids,
+        peer_input=peer_input_TD,
+        peer_count=peer_routes[0] if peer_routes else None,
+        peer_ids=peer_routes[1] if peer_routes else None,
         **pdl_launch_kwargs(),
     )
 
@@ -308,6 +328,9 @@ def _triton_copy_routing_and_dispatch(
     NUM_EXPERTS: tl.constexpr,
     VALIDATE_EXPERT_IDS: tl.constexpr,
     PDL: tl.constexpr,
+    peer_input=None,
+    peer_count=None,
+    peer_ids=None,
 ):
     pdl_wait_then_release(PDL)
     # int64: pid * BLOCK_SIZE wraps int32 once the published payload exceeds 2**31 elements.
@@ -323,6 +346,8 @@ def _triton_copy_routing_and_dispatch(
         x_offsets = x_rows * x_stride_0 + x_cols * x_stride_1
     x_values = tl.load(x_ptr + x_offsets, mask=x_mask)
     tl.store(dispatch_ptr + offsets, x_values, mask=x_mask)
+    if peer_input is not None:
+        tl.store(peer_input + offsets, x_values, mask=x_mask)
 
     if block_start < routing_num_elements:
         routing_mask = offsets < routing_num_elements
@@ -343,6 +368,10 @@ def _triton_copy_routing_and_dispatch(
                 tl.device_print("DistMoE expert ID is outside [-1, num_experts)")
             device_trap_if(should_trap)
         tl.store(routing_ptr + offsets, expert_ids, mask=routing_mask)
+        if peer_ids is not None:
+            tl.store(peer_ids + offsets, expert_ids, mask=routing_mask)
+    if peer_count is not None:
+        tl.store(peer_count + offsets, routing_num_rows, mask=offsets == 0)
     tl.store(
         routing_token_count_ptr + offsets,
         routing_num_rows,

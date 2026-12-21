@@ -8,12 +8,17 @@
 
 import dataclasses
 import datetime
+import gc
+import importlib.util
+import os
 import tempfile
 import threading
 import types
 import unittest
 import weakref
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any, Callable, get_args, Literal
 from unittest import mock
 
@@ -60,13 +65,20 @@ from dist_moe._triton_ops import (
     copy_routing_and_dispatch,
 )
 from dist_moe.formats import (
+    AxisMask,
     BlockScaledFormat as _KernelBlockScaledFormat,
+    BlockScaledFormatId,
+    BlockScaledProducer,
+    ScaleFactorLayout,
+    ScaleFactorLayoutId,
+    ScaleReduction,
     canonical_situ_glu,
     SITU_GLU_GATE_BETA_DEFAULT,
     SITU_GLU_UP_BETA_DEFAULT,
 )
 from dist_moe.kernels import (
     blockscaled_config as blockscaled_config_impl,
+    blockscaled_quantize as cute_quant,
     chunked_mega_blockscaled_grouped_gemm as chunked_mega_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
@@ -77,6 +89,7 @@ from dist_moe.kernels import (
 )
 from dist_moe.kernels.triton import swiglu as swiglu_impl
 from dist_moe.kernels.triton.broadcast_n_reduction import scale_and_sum
+from dist_moe.kernels.triton_quantization import blockscaled_quantize as triton_quant
 from torch._higher_order_ops.effects import has_effects
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.device_mesh import init_device_mesh
@@ -88,6 +101,62 @@ from torch.utils.checkpoint import (
     CheckpointPolicy,
     create_selective_checkpoint_contexts,
 )
+
+
+def _kernel_calls(launches: mock.Mock, name: str) -> list[Any]:
+    """Select launches by the DSL function that received the routed tensors."""
+    return [
+        call for call in launches.call_args_list if call.args[0].fn.__name__ == name
+    ]
+
+
+def _requires_helion(gpus: int = 1):
+    """Skip before launching workers if the requested hardware or optional provider is absent."""
+    return unittest.skipUnless(
+        _has_helion_dist_moe(gpus),
+        "requires dist-moe[helion] and supported GPUs",
+    )
+
+
+def _has_helion_dist_moe(gpus: int = 1) -> bool:
+    """Check the optional BF16 provider and each device before spawning workers."""
+    if torch.cuda.device_count() < gpus or any(
+        torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3))
+        for rank in range(gpus)
+    ):
+        return False
+    spec = importlib.util.find_spec("helion")
+    return spec is not None and any(
+        (Path(root) / "dist_moe" / "__init__.py").is_file()
+        for root in spec.submodule_search_locations or ()
+    )
+
+
+def _observe_calls(obj: Any, name: str) -> AbstractContextManager[mock.Mock]:
+    """Record calls while running the original kernel or dispatcher."""
+    return mock.patch.object(obj, name, wraps=getattr(obj, name))
+
+
+@torch.no_grad()
+def _copy_inputs(dst: tuple[torch.Tensor, ...], src: tuple[torch.Tensor, ...]) -> None:
+    """Refresh the data, expert IDs and scores at their captured addresses."""
+    for target, value in zip(dst, src, strict=True):
+        target.copy_(value)
+
+
+def _offset_copy(tensor: torch.Tensor, offset: int) -> torch.Tensor:
+    """Copy the input to a contiguous view with a nonzero storage offset."""
+    flat = tensor.new_empty(tensor.numel() + offset)
+    return flat[offset:].view_as(tensor).copy_(tensor)
+
+
+def _init_single_rank_nccl() -> torch.device:
+    """Use real symmetric memory for one rank on the current CUDA device."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    dist.init_process_group(
+        "nccl", store=dist.HashStore(), rank=0, world_size=1, device_id=device
+    )
+    return device
 
 
 def _is_blackwell() -> bool:
@@ -152,12 +221,23 @@ def _run_two_rank_test(rank: int, test_name: str, rendezvous_file: str) -> None:
         dist.destroy_process_group()
 
 
-def with_comms(test: Callable[..., None]) -> Callable[..., None]:
-    """Run one unittest method in two local NCCL worker processes."""
+def with_comms(
+    test: Callable[..., None], *, conditional_capture: bool = False
+) -> Callable[..., None]:
+    """Run a two-rank test, selecting a compatible allocator before spawn if it exercises CUDA IF."""
 
     @wraps(test)
     def wrapped(self: unittest.TestCase) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        allocator = "backend:native,graph_capture_record_stream_reuse:False"
+        config = (
+            mock.patch.dict(
+                os.environ,
+                {"PYTORCH_ALLOC_CONF": allocator, "PYTORCH_CUDA_ALLOC_CONF": allocator},
+            )
+            if conditional_capture
+            else nullcontext()
+        )
+        with config, tempfile.TemporaryDirectory() as directory:
             torch.multiprocessing.spawn(
                 _run_two_rank_test,
                 args=(test.__name__, f"{directory}/rendezvous"),
@@ -389,8 +469,284 @@ def _blockscaled_tolerance(
         ) from error
 
 
+# Fixed-width CPU checks override only the dimensions or policy they exercise.
+_small_config = partial(
+    dist_moe.Config,
+    max_num_local_input_tokens=8,
+    hidden_dim=256,
+    intermediate_dim=256,
+    num_experts=4,
+    top_k=2,
+    max_moe_layers_per_activation_slot=1,
+)
+
+
 class DistMoeConfigTest(unittest.TestCase):
     """CPU validation tests for the public configuration surface."""
+
+    def test_context_rejects_unsupported_group_before_allocation(self) -> None:
+        """A divisible expert count still cannot split the routing grid across three ranks."""
+        config = _small_config(num_experts=6)
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(dist, "get_world_size", return_value=3),
+            self.assertRaisesRegex(ValueError, "power of two"),
+        ):
+            dist_moe.create_context(group=mock.Mock(), config=config)
+
+    def test_flattened_weights_preserve_each_projection_width(self) -> None:
+        """Grouping preserves storage and rejects equal-size matrices with the wrong axes."""
+        context = mock.Mock(hidden_dim=16)
+        context.config.num_experts = 4
+        context.config.intermediate_dim = 8
+        w13 = torch.empty(32, 16)
+        w2 = torch.empty(32, 8)
+        with mock.patch.object(dist, "get_world_size", return_value=2):
+            a, b = api_impl._reshape_weights(w13, w2, context)
+            self.assertEqual(a.shape, (2, 16, 16))
+            self.assertEqual(b.shape, (2, 16, 8))
+            self.assertEqual(a.data_ptr(), w13.data_ptr())
+            self.assertEqual(b.data_ptr(), w2.data_ptr())
+            with self.assertRaisesRegex(ValueError, "flattened W13"):
+                api_impl._reshape_weights(w13.view(64, 8), w2, context)
+            with self.assertRaisesRegex(ValueError, "flattened W2"):
+                api_impl._reshape_weights(w13, w2.view(64, 4), context)
+
+    def test_weight_preflight_checks_the_original_layout(self) -> None:
+        """Reject reordering views before flattening or in-place accumulation."""
+        ctx = mock.Mock(hidden_dim=256, top_k=2, max_num_local_input_tokens=2)
+        ctx.config.num_experts = 2
+        ctx.config.intermediate_dim = 256
+        policy = ctx.config.block_scaled = dist_moe.BlockScaledConfig()
+        with (
+            FakeTensorMode(),
+            mock.patch.object(dist, "get_world_size", return_value=1),
+        ):
+            x_TD = torch.empty(2, 256, dtype=torch.bfloat16, device="cuda:0")
+            ids_TK = torch.empty(2, 2, dtype=torch.int64, device=x_TD.device)
+            scores_TK = torch.empty(2, 2, device=x_TD.device)
+            ctx.buffers.routing.buffer_ptrs_tensor = ids_TK
+            w13_EFD = x_TD.new_empty((2, 512, 256))
+            w2_EDF = x_TD.new_empty((2, 256, 256))
+            prepared = dist_moe.prepare_block_scaled_weight(w2_EDF, policy)
+            with self.assertRaisesRegex(ValueError, "output dimension must be twice"):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, prepared, prepared, ctx
+                )
+            with self.assertRaisesRegex(ValueError, "same CUDA device"):
+                dist_moe.routed_experts(
+                    x_TD.to("cuda:1"),
+                    ids_TK.to("cuda:1"),
+                    scores_TK.to("cuda:1"),
+                    prepared,
+                    prepared,
+                    ctx,
+                )
+            ctx.config.block_scaled = None
+            ctx.config.inference = False
+            w2_EDF.requires_grad_()
+            w13_EF2D = w13_EFD.view(2, 256, 2, 256)
+            with self.assertRaisesRegex(ValueError, "gate-axis w13 must be contiguous"):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, w13_EF2D.transpose(1, 2), w2_EDF, ctx
+                )
+            materialize = mock.Mock(
+                side_effect=AssertionError("unexpected weight hook")
+            )
+            options = dist_moe.ExecutionOptions(
+                weights_preprocess_fn=materialize, inplace_wgrad_accum=True
+            )
+            with self.assertRaisesRegex(ValueError, "contiguous source weights"):
+                dist_moe.routed_experts(
+                    x_TD,
+                    ids_TK,
+                    scores_TK,
+                    w13_EFD,
+                    w2_EDF.transpose(1, 2),
+                    ctx,
+                    options=options,
+                )
+            with self.assertRaisesRegex(
+                ValueError, "operation tensors must be contiguous"
+            ):
+                dist_moe.routed_experts(
+                    x_TD.T.contiguous().T,
+                    ids_TK,
+                    scores_TK,
+                    w13_EFD,
+                    w2_EDF,
+                    ctx,
+                    options=options,
+                )
+            materialize.assert_not_called()
+
+    def test_helion_two_route_return_preserves_prefill_and_disabled_pdl(self) -> None:
+        """Check the measured token and column limits and the native math settings."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion import weighted_return
+
+        def selected(tokens, topk, columns, *, offset=0, dtype=torch.bfloat16):
+            """Select on a shaped metadata-only expert return."""
+            storage = torch.empty(
+                tokens * topk * columns + offset, device="meta", dtype=dtype
+            )
+            rows_MD = storage[offset:].view(tokens * topk, columns)
+            scores_TK = torch.empty((tokens, topk), device="meta")
+            return weighted_return.supports_weighted_return_pair(
+                rows_MD, scores_TK, dtype
+            )
+
+        math_knobs = weighted_return.triton.knobs.language
+        with math_knobs.scope(), mock.patch.object(pdl_impl, "_PDL_DISABLED", False):
+            math_knobs.default_fp_fusion = True
+            with pdl_impl.pdl_launches(True):
+                self.assertTrue(selected(128, 2, 4096))
+                with math_knobs.scope():
+                    math_knobs.default_fp_fusion = False
+                    self.assertFalse(selected(128, 2, 4096))
+                self.assertFalse(selected(129, 2, 3584))
+                self.assertFalse(selected(64, 2, 4224))
+                self.assertFalse(selected(16, 1, 256))
+                self.assertFalse(selected(8, 2, 256, offset=1))
+                self.assertFalse(selected(8, 2, 256, dtype=torch.float16))
+            with pdl_impl.pdl_launches(False):
+                self.assertFalse(selected(8, 2, 256))
+
+    def test_helion_bf16_placement_bounds_all_operands(self) -> None:
+        """Automatic indexing declines a placed projection when any operand reaches 2**31 elements."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion import bf16_routing
+
+        context = mock.Mock()
+        context.group.size.return_value = 2
+        context.config.inference = False
+        template = torch.empty(0, device="meta")
+        # Isolate the weight, source rows and destination with legal alignments.
+        cases = (
+            ((64, 16384, 8192, 4096, 8064), (64, 16384, 8192, 4096, 8192)),
+            ((2, 261888, 131072, 256, 8192), (2, 262144, 131072, 256, 8192)),
+            ((2, 512, 262143, 8192, 256), (2, 512, 262144, 8192, 256)),
+        )
+        with mock.patch.object(bf16_routing._placed.settings, "index_dtype", None):
+            for fits, exceeds in cases:
+                for shape, expected in ((fits, True), (exceeds, False)):
+                    experts, capacity, slots, hidden, features = shape
+                    context.config.hidden_dim = hidden
+                    context.config.intermediate_dim = features
+                    with self.subTest(shape=shape):
+                        placement = bf16_routing.make_placement(
+                            context, template, capacity, slots, experts
+                        )
+                        self.assertEqual(placement is not None, expected)
+
+            # W2 fits even on a training context. Only the backward W13
+            # contraction sees a weight with the doubled reduction width.
+            context.config.hidden_dim = 4096
+            context.config.intermediate_dim = 8192
+            self.assertIsNotNone(
+                bf16_routing.make_placement(context, template, 8192, 8192, 32)
+            )
+            scatter_ptrs_M = torch.empty(8192, dtype=torch.int64, device="meta")
+            offsets_E1 = torch.empty(33, dtype=torch.int64, device="meta")
+            self.assertIsNone(
+                bf16_routing.placement_from_saved_scatter(
+                    context, scatter_ptrs_M, offsets_E1, 8192
+                )
+            )
+
+    def test_helion_bf16_gather_bounds_loads_by_expert(self) -> None:
+        """Check that each BF16 gather disables full-allocation input loads.
+
+        Inspect both training configs and all three inference fallbacks.
+        A numerical check misses a read into the next expert because the
+        projection discards results outside the current expert.
+        """
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion.bf16_routing import gather_projection
+
+        for gather in (
+            gather_projection("inference_w13", situ=False, rows=1),
+            gather_projection("inference_w13", situ=True, rows=1),
+            gather_projection("inference_w13", situ=True, rows=2),
+            gather_projection("training_w13"),
+            gather_projection("w2_dgrad"),
+        ):
+            projection = gather.configs[0]["cute_companion_configs"][-1]
+            self.assertFalse(projection["tcgen05_grouped_full_allocation_a"])
+
+    def test_helion_bf16_declared_kernel_bounds(self) -> None:
+        """Check empty and padded row counts and WGRAD selection without allocating a 4 GiB arena."""
+        pytest.importorskip("helion.dist_moe")
+        from dist_moe._helion.bf16_routing import padded_projection_rows
+        from dist_moe._helion.bf16_routing import supports_gather_projection
+        from dist_moe._helion.bf16_training import TrainingExperts
+
+        self.assertEqual(padded_projection_rows(0), 128)
+        config = _small_config(
+            backend="helion", max_num_local_input_tokens=2, top_k=1, num_experts=2
+        )
+        counts_E = torch.tensor([2, 0], dtype=torch.int32)
+        count_1 = torch.tensor([2], dtype=torch.int32)
+        offsets_E1 = torch.tensor([0, 2, 2], dtype=torch.int64)
+        grad_w2_EDF = torch.empty((2, 256, 256), dtype=torch.bfloat16)
+        singleton_EDF = grad_w2_EDF[:1]
+        strided_singleton_EDF = grad_w2_EDF[::2]
+        self.assertTrue(strided_singleton_EDF.is_contiguous())
+        self.assertEqual(strided_singleton_EDF.stride(), (131072, 256, 1))
+        for capacity, arena_elements, accepted, padded_rows in (
+            (0, 1024, True, 0),
+            (1, 1024, False, 128),
+            (2, 1024, True, 128),
+            (128, 1024, False, 128),
+            (129, 1024, False, 256),
+            (2, 2**31 - 1, True, 128),
+            (2, 2**31, False, 128),
+        ):
+            with self.subTest(capacity=capacity, arena_elements=arena_elements):
+                arena_bytes = torch.empty(
+                    2 * arena_elements, dtype=torch.uint8, device="meta"
+                )
+                experts = TrainingExperts(
+                    config,
+                    arena_bytes,
+                    counts_E,
+                    count_1,
+                    capacity,
+                    forward_offsets_E1=offsets_E1,
+                )
+                self.assertEqual(experts._rows(256).size(0), padded_rows)
+                for weight_EDF in (grad_w2_EDF, singleton_EDF):
+                    self.assertEqual(
+                        experts.supports_weight_gradient(weight_EDF, False), accepted
+                    )
+                self.assertFalse(
+                    experts.supports_weight_gradient(strided_singleton_EDF, False)
+                )
+        self.assertTrue(supports_gather_projection(16_384, 4096, 2**31 - 1))
+        self.assertFalse(supports_gather_projection(16_384, 4096, 2**31))
+        self.assertFalse(supports_gather_projection(16_384, 4352, 1024))
+        self.assertFalse(supports_gather_projection(16_383, 4096, 1024))
+
+    def test_helion_bf16_peer_reservation_and_spill(self) -> None:
+        """The static peer copy is charged to device scratch and a real spill is rejected."""
+        config = _small_config(
+            max_num_local_input_tokens=8192, inference=True, backend="helion"
+        )
+        plan = dist_moe.plan_memory(config, ep_size=2)
+        self.assertEqual(plan.inference_operand_bytes, 256 * 256 * 2)
+        self.assertLessEqual(plan.inference_operand_bytes, plan.device_scratch_bytes)
+        self.assertIsNone(
+            dist_moe.plan_memory(
+                dataclasses.replace(config, backend="native"), 2
+            ).inference_operand_bytes
+        )
+        with self.assertRaisesRegex(ValueError, "VMM host spill"):
+            dist_moe.plan_memory(
+                dataclasses.replace(
+                    config, vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=2.0)
+                ),
+                2,
+            )
 
     def test_situ_glu_defaults_match_public_fields(self) -> None:
         """Gate and up defaults match the public SiTU-GLU configuration fields."""
@@ -1812,6 +2168,32 @@ class DistMoeConfigTest(unittest.TestCase):
                 wgrad_postprocess_fn=lambda _name, gradient: gradient,
             )
 
+    def test_wgrad_requires_a_contiguous_gradient_owner(self) -> None:
+        """A contiguous view must not transpose its owner's previous gradient."""
+        parameter = (
+            torch.empty(2, 3, 3, dtype=torch.bfloat16).mT.detach().requires_grad_()
+        )
+        initial = torch.arange(18, dtype=parameter.dtype).view_as(parameter)
+        parameter.grad = initial.clone()
+        source = parameter.mT
+        self.assertTrue(source.is_contiguous())
+        self.assertFalse(parameter.is_contiguous())
+        up = torch.empty_like(source, requires_grad=True)
+        refs = _weak_parameter_ref(up), _weak_parameter_ref(source)
+        args = refs, up.shape, source.shape, None
+
+        # Registered backward falls back to autograd until both gradients
+        # exist. Eager backward would write the existing W2 immediately.
+        destinations = _resolve_parameter_grad_destinations(*args)
+        self.assertFalse(destinations[0].accumulate)
+        self.assertTrue(destinations[1].accumulate)
+        with self.assertRaisesRegex(RuntimeError, "contiguous parameter"):
+            _resolve_parameter_grad_destinations(*args, allow_partial=True)
+        up.grad = torch.zeros_like(up)
+        with self.assertRaisesRegex(RuntimeError, "contiguous parameter"):
+            _resolve_parameter_grad_destinations(*args)
+        torch.testing.assert_close(parameter.grad, initial, rtol=0, atol=0)
+
     def test_wgrad_accumulation_resolves_explicit_parameter_owner(self) -> None:
         """A local compute tensor may accumulate into an outer parameter."""
         compute = torch.empty(2, 3, requires_grad=True)
@@ -1957,6 +2339,36 @@ class DistMoeBufferTest(unittest.TestCase):
         self.assertNotEqual(first.hdl.buffer_ptrs, second.hdl.buffer_ptrs)
         for buffer in (first, second):
             self.assertEqual(buffer.allocation.data_ptr(), buffer.hdl.buffer_ptrs[0])
+
+    def test_aligned_peer_views_use_distinct_storage_bases(self) -> None:
+        """Both handles give Helion a flat-grid payload outside the registered base.
+
+        Raw peer pointers and typed aliases must agree exactly, including
+        a nonzero element offset. Only the owning allocation is registered.
+        """
+        device = _init_single_rank_nccl()
+        for emulate in (False, True):
+            with self.subTest(emulate=emulate):
+                buffer = SymmetricMemoryBuffer.create(
+                    (4, 128),
+                    torch.bfloat16,
+                    dist.group.WORLD,
+                    device,
+                    emulate_peer_buffers=emulate,
+                    separate_payload=True,
+                )
+                offset = buffers_impl._PAYLOAD_ALIGNMENT_BYTES
+                address = buffer.buffer_ptrs_tensor.item()
+                self.assertEqual(buffer.allocation.nbytes, offset + 1024)
+                self.assertEqual(address, buffer.allocation.data_ptr() + offset)
+                self.assertEqual(address % 256, 0)
+                self.assertEqual(address, buffer.local().data_ptr())
+                self.assertEqual(address, buffer.local((1024,), torch.uint8).data_ptr())
+                view = buffer.view(0, (1,), torch.int32, storage_offset=1)
+                self.assertEqual(view.data_ptr(), address + 4)
+                is_symmetric = buffers_impl.symm_mem.is_symm_mem_tensor
+                self.assertTrue(is_symmetric(buffer.allocation))
+                self.assertFalse(is_symmetric(buffer.local()))
 
     def test_multi_rank_fake_process_group_models_virtual_peers(self) -> None:
         """Fake symmetric memory aliases every virtual peer to the owned allocation."""
@@ -2473,8 +2885,25 @@ class DistMoeKernelTest(unittest.TestCase):
         shapes. Top-2 of 4 local experts at EP 1, 8 tokens: the pointer tables
         hold 8 x 2 = 16 rows, below num_experts x tokens = 32. Equality is exact.
         """
-        context, case_a, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        backends = ["native"]
+        if _has_helion_dist_moe():
+            backends.append("helion")
+        for backend in backends:
+            for flattened in (False, True):
+                with self.subTest(backend=backend, flattened=flattened):
+                    self._check_bf16_training_state_shapes(backend, flattened)
+
+    def _check_bf16_training_state_shapes(
+        self, backend: Literal["native", "helion"], flattened: bool
+    ) -> None:
+        """Compare the nine saved-tensor layouts from fake and real registered calls."""
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            inference=False, backend=backend
+        )
         x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+        if flattened:
+            w13_EFD = w13_EFD.flatten(0, 1)
+            w2_EDF = w2_EDF.flatten(0, 1)
         for tensor in (x_TD, topk_scores_TK, w13_EFD, w2_EDF):
             tensor.requires_grad_()
 
@@ -2844,6 +3273,51 @@ class DistMoeKernelTest(unittest.TestCase):
                 torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
             )
 
+    def test_weight_refill_rejects_foreign_scale_before_writing(self) -> None:
+        """A foreign scale must fail before refill changes any quantized data."""
+        weight_ENK = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16)
+        config = dist_moe.BlockScaledConfig()
+        prepared = dist_moe.prepare_block_scaled_weight(weight_ENK, config)
+        bad = type(prepared)._create(
+            source=weight_ENK,
+            format=prepared.format,
+            fprop_data=prepared.fprop_data,
+            fprop_scale=prepared.fprop_scale.cpu(),
+            dgrad_data=prepared.dgrad_data,
+            dgrad_scale=prepared.dgrad_scale,
+        )
+        assert prepared.dgrad_scale is not None
+        data = prepared.fprop_data.view(torch.uint8)
+        scale = prepared.dgrad_scale.view(torch.uint8)
+        before_data, before_scale = data.clone(), scale.clone()
+        with self.assertRaisesRegex(ValueError, "prepared weight operands"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=bad)
+        self.assertTrue(torch.equal(before_data, data))
+        self.assertTrue(torch.equal(before_scale, scale))
+
+        prepared.fprop_scale.t_()
+        with self.assertRaisesRegex(ValueError, "MXFP8 training layout"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=prepared)
+        self.assertTrue(torch.equal(before_data, data))
+        self.assertTrue(torch.equal(before_scale, scale))
+
+        prepared.fprop_scale.t_()
+        prepared.dgrad_scale.set_(prepared.fprop_scale)
+        with self.assertRaisesRegex(ValueError, "MXFP8 training layout"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=prepared)
+        self.assertTrue(torch.equal(before_data, data))
+
+        # Keep both scales disjoint from each other but put one in qdata.
+        other = dist_moe.prepare_block_scaled_weight(weight_ENK, config)
+        snapshot = other.fprop_data.view(torch.uint8).clone()
+        misplaced = other.fprop_scale
+        misplaced.set_(
+            other.fprop_data.untyped_storage(), 0, misplaced.shape, misplaced.stride()
+        )
+        with self.assertRaisesRegex(ValueError, "MXFP8 training layout"):
+            dist_moe.prepare_block_scaled_weight(-2 * weight_ENK, config, out=other)
+        self.assertTrue(torch.equal(snapshot, other.fprop_data.view(torch.uint8)))
+
     def test_mxfp8_inference_32x32_preserves_training_weights(self) -> None:
         """Keep canonical training quantization, including interleaved scale rows.
 
@@ -3050,6 +3524,96 @@ class DistMoeKernelTest(unittest.TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
+    def test_bf16_inference_preserves_cow_scores(self) -> None:
+        """Top-1 uses the ordinary reduction. Eager and capture must preserve the score alias."""
+        backends = ("native", "helion") if _has_helion_dist_moe() else ("native",)
+        for backend in backends:
+            with self.subTest(backend=backend):
+                ctx, (x_TD, ids_TK, scores_TK), _, w13, w2 = self._create_case(
+                    top_k=1, inference=True, backend=backend
+                )
+                run = partial(
+                    dist_moe.routed_experts,
+                    x_TD,
+                    ids_TK,
+                    w13_weight=w13,
+                    w2_weight=w2,
+                    context=ctx,
+                )
+                expected_TD = run(scores_TK)
+                alias_TK = scores_TK._lazy_clone()
+                address = alias_TK.const_data_ptr()
+                torch.testing.assert_close(run(alias_TK), expected_TD, rtol=0, atol=0)
+                self.assertTrue(torch._C._is_cow_tensor(alias_TK))
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replay_TD = run(alias_TK)
+                graph.replay()
+                torch.testing.assert_close(replay_TD, expected_TD, rtol=0, atol=0)
+                self.assertTrue(torch._C._is_cow_tensor(alias_TK))
+                self.assertEqual(alias_TK.const_data_ptr(), address)
+                del graph
+
+    @_requires_helion()
+    def test_helion_bf16_offset_weights_match_aligned_weights(self) -> None:
+        """Check outputs and all four training gradients for contiguous, misaligned weights."""
+        self._check_helion_weight_layout(num_experts=2)
+
+    @_requires_helion()
+    def test_helion_bf16_singleton_weight_stride_matches_canonical(self) -> None:
+        """Check aligned singleton expert views through forward and all four gradients."""
+        self._check_helion_weight_layout(num_experts=1)
+
+    def _check_helion_weight_layout(self, num_experts: int) -> None:
+        """Compare a noncanonical weight layout with its ordinary contiguous control."""
+        _init_single_rank_nccl()
+        for inference in (True, False):
+            with self.subTest(inference=inference):
+                ctx, inputs, _, w13, w2 = self._create_case(
+                    num_experts=num_experts,
+                    top_k=num_experts,
+                    backend="helion",
+                    inference=inference,
+                )
+
+                def variant(weight):
+                    """Return an aligned odd singleton stride or a two-byte offset."""
+                    if num_experts == 1:
+                        view = weight.as_strided(
+                            weight.shape, (1, *weight.stride()[1:])
+                        )
+                        self.assertTrue(view.is_contiguous())
+                        self.assertEqual(view.const_data_ptr(), weight.const_data_ptr())
+                        return view
+                    view = _offset_copy(weight, 1)
+                    self.assertEqual(view.const_data_ptr() % 16, 2)
+                    return view
+
+                grad = torch.randn_like(inputs[0])
+
+                def step(up, down):
+                    """Run a full step with the supplied weight storage."""
+                    x, ids, scores = inputs
+                    x, scores, up, down = [
+                        v.detach().requires_grad_(not inference)
+                        for v in (x, scores, up, down)
+                    ]
+                    with torch.set_grad_enabled(not inference):
+                        y = dist_moe.routed_experts(x, ids, scores, up, down, ctx)
+                        if inference:
+                            return (y,)
+                        y.backward(grad)
+                    gradients = (x.grad, scores.grad, up.grad, down.grad)
+                    self.assertTrue(all(value is not None for value in gradients))
+                    return y.detach(), *gradients
+
+                try:
+                    expected = step(w13, w2)
+                    actual = step(variant(w13), variant(w2))
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                finally:
+                    ctx.close()
+
     def _create_case(
         self,
         *,
@@ -3060,6 +3624,8 @@ class DistMoeKernelTest(unittest.TestCase):
         intermediate_dim: int = 256,
         max_moe_layers_per_activation_slot: int = 1,
         num_activation_slots: int = 1,
+        activation_slot_capacity_factor: float = 1.0,
+        backend: Literal["native", "helion"] = "native",
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
@@ -3078,6 +3644,8 @@ class DistMoeKernelTest(unittest.TestCase):
             intermediate_dim: Expert hidden width.
             max_moe_layers_per_activation_slot: Sequential MoE layers sharing one slot.
             num_activation_slots: Number of independent activation slots.
+            activation_slot_capacity_factor: Saved-state budget relative to balanced traffic.
+            backend: Backend selected for the expert projections.
             activation: SwiGLU variant used by the expert MLP.
             swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
             swiglu_limit: Preactivation bound for clamped SwiGLU.
@@ -3140,8 +3708,11 @@ class DistMoeKernelTest(unittest.TestCase):
                 num_experts=num_experts,
                 max_moe_layers_per_activation_slot=max_moe_layers_per_activation_slot,
                 device_scratch_capacity_factor=1.0,
-                activation_slot_capacity_factor=(None if inference else 1.0),
+                activation_slot_capacity_factor=(
+                    None if inference else activation_slot_capacity_factor
+                ),
                 num_activation_slots=0 if inference else num_activation_slots,
+                backend=backend,
                 block_scaled=block_scaled,
                 activation=activation,
                 swiglu_alpha=swiglu_alpha,
@@ -3153,6 +3724,208 @@ class DistMoeKernelTest(unittest.TestCase):
         )
         self.addCleanup(context.close)
         return context, (x_a, ids_a, scores_a), (x_b, ids_b, scores_b), w13, w2
+
+    @staticmethod
+    def _compact_weight_step(
+        context, inputs, dy, w13, w2, *, train_scores=True, **options
+    ):
+        """Compare weight formats with the same inputs and upstream gradient."""
+        x, ids, scores = inputs
+        data = x.detach().requires_grad_()
+        route_scores = scores.detach().requires_grad_(train_scores)
+        output = dist_moe.routed_experts(
+            data,
+            ids,
+            route_scores,
+            w13,
+            w2,
+            context,
+            options=dist_moe.ExecutionOptions(**options),
+        )
+        output.backward(dy)
+        return output.detach(), data.grad, route_scores.grad
+
+    def test_compact_weight_preprocess_receives_original_sources(self) -> None:
+        """Check exact BF16 and MXFP8 results after rematerializing compact sources."""
+        _init_single_rank_nccl()
+        mxfp8 = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.MXFP8_E4M3, pipeline="staged"
+        )
+        for policy in (None, mxfp8):
+            ctx, inputs, _, w13, w2 = self._create_case(
+                num_experts=2, top_k=2, inference=False, block_scaled=policy
+            )
+            run = partial(
+                self._compact_weight_step, ctx, inputs, torch.randn_like(inputs[0])
+            )
+            for packed in (True, False):
+                with self.subTest(policy=policy, packed=packed):
+                    if packed:
+                        sources = [
+                            torch.randint(
+                                256,
+                                (w.numel() // 2,),
+                                dtype=torch.uint8,
+                                device=w.device,
+                            )
+                            for w in (w13, w2)
+                        ]
+                    else:
+                        sources = [
+                            w.to(torch.float8_e4m3fn).view(-1, 128) for w in (w13, w2)
+                        ]
+                        sources[0].requires_grad_()
+                    seen = []
+
+                    def unpack(source):
+                        """Expand the original format to a valid flattened compute weight."""
+                        seen.append((source.const_data_ptr(), source.shape))
+                        if packed:
+                            nibbles = torch.stack((source & 15, source >> 4), dim=-1)
+                            return (
+                                nibbles.to(torch.bfloat16)
+                                .sub_(7)
+                                .mul_(1 / 64)
+                                .view(-1, 256)
+                            )
+                        return source.to(torch.bfloat16).view(-1, 256)
+
+                    grouped = [
+                        unpack(w)
+                        .view_as(shape)
+                        .detach()
+                        .requires_grad_(w.requires_grad)
+                        for w, shape in zip(sources, (w13, w2), strict=True)
+                    ]
+                    seen.clear()
+
+                    reference = run(
+                        *grouped,
+                        weights_preprocess_fn=lambda w: w,
+                        train_scores=not packed,
+                    )
+                    actual = run(
+                        *sources, weights_preprocess_fn=unpack, train_scores=not packed
+                    )
+                    self.assertEqual(
+                        seen, [(w.const_data_ptr(), w.shape) for w in sources] * 2
+                    )
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    for source, weight in zip(sources, grouped, strict=True):
+                        if source.requires_grad:
+                            self.assertIsNotNone(source.grad)
+                            torch.testing.assert_close(
+                                source.grad.to(torch.bfloat16),
+                                weight.grad.view_as(source)
+                                .to(source.dtype)
+                                .to(torch.bfloat16),
+                                rtol=0,
+                                atol=0,
+                            )
+                        else:
+                            self.assertIsNone(source.grad)
+
+    def test_trainable_compact_weights_require_a_gradient_owner(self) -> None:
+        """Check exact gradients for both source and caller-owned WGRAD outputs."""
+        _init_single_rank_nccl()
+        mxfp8 = dist_moe.BlockScaledConfig(
+            format=dist_moe.BlockScaledFormat.MXFP8_E4M3, pipeline="staged"
+        )
+        for policy in (None, mxfp8):
+            with self.subTest(policy=policy):
+                self._check_compact_wgrad_ownership(policy)
+
+    def _check_compact_wgrad_ownership(self, policy) -> None:
+        """Compare two external ownership contracts with a native logical-weight step."""
+        ctx, (x, ids, scores), _, up, down = self._create_case(
+            num_experts=2, top_k=2, inference=False, block_scaled=policy
+        )
+        compact = up[:, ::2, :].contiguous().to(torch.float8_e4m3fn).reshape(-1)
+        dy = torch.randn_like(x)
+
+        def expand(weight):
+            """Materialize repeated expert rows from the compact FP8 W13."""
+            if weight.ndim == 1:
+                return (
+                    weight.to(torch.bfloat16)
+                    .view(2, 256, 256)
+                    .repeat_interleave(2, dim=1)
+                )
+            return weight
+
+        run = partial(
+            self._compact_weight_step,
+            ctx,
+            (x, ids, scores),
+            dy,
+            weights_preprocess_fn=expand,
+        )
+        opts = dist_moe.ExecutionOptions(weights_preprocess_fn=expand)
+        source = compact.detach().requires_grad_()
+        with self.assertRaisesRegex(
+            ValueError,
+            "trainable w13 source has 131072 elements.*compute weight has 262144",
+        ):
+            dist_moe.routed_experts(x, ids, scores, source, down, ctx, options=opts)
+
+        logical = expand(compact).detach().requires_grad_()
+        canonical_down = down.detach().requires_grad_()
+        expected = run(logical, canonical_down)
+        record = mock.Mock(wraps=expand)
+        with torch.no_grad():
+            opts = dist_moe.ExecutionOptions(weights_preprocess_fn=record)
+            actual = dist_moe.routed_experts(
+                x, ids, scores, source, down, ctx, options=opts
+            )
+        self.assertIs(record.call_args_list[0].args[0], source)
+        self.assertIs(record.call_args_list[1].args[0], down)
+        torch.testing.assert_close(actual, expected[0], rtol=0, atol=0)
+
+        def keep(name, grad):
+            """Return a logical WGRAD, which has no ordinary compact W13 destination."""
+            return grad
+
+        with self.assertRaisesRegex(
+            ValueError, "wgrad_postprocess_fn must return None.*w13"
+        ):
+            run(
+                source,
+                down.detach().requires_grad_(),
+                wgrad_postprocess_fn=keep,
+            )
+
+        captured = {}
+
+        def consume(name, grad):
+            """Consume only the expanded projection's WGRAD."""
+            if name == "w13":
+                captured[name] = grad.clone()
+                return None
+            return grad
+
+        trainable_down = down.detach().requires_grad_()
+        actual_step = run(source, trainable_down, wgrad_postprocess_fn=consume)
+        torch.testing.assert_close(actual_step, expected, rtol=0, atol=0)
+        self.assertIsNone(source.grad)
+        torch.testing.assert_close(captured["w13"], logical.grad, rtol=0, atol=0)
+        torch.testing.assert_close(
+            trainable_down.grad, canonical_down.grad, rtol=0, atol=0
+        )
+
+        owned = {}
+
+        def destination(name, shape, dtype, device):
+            """Allocate each logical WGRAD directly in caller-owned storage."""
+            owned[name] = torch.empty(shape, dtype=dtype, device=device)
+            return owned[name], False
+
+        trainable_down = down.detach().requires_grad_()
+        actual_step = run(source, trainable_down, wgrad_destination_fn=destination)
+        torch.testing.assert_close(actual_step, expected, rtol=0, atol=0)
+        self.assertIsNone(source.grad)
+        self.assertIsNone(trainable_down.grad)
+        torch.testing.assert_close(owned["w13"], logical.grad, rtol=0, atol=0)
+        torch.testing.assert_close(owned["w2"], canonical_down.grad, rtol=0, atol=0)
 
     def test_context_accepts_bounded_token_shapes(self) -> None:
         """Reuse one training context from one row through its capacity."""
@@ -3198,7 +3971,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     dist_moe.routed_experts(*tensors, w13, w2, context)
 
     def test_prepared_weights_accept_bounded_token_shape(self) -> None:
-        """Prepared MXFP8 inference accepts a call below context capacity."""
+        """Prepared MXFP8 accepts bounded BF16 inputs and rejects invalid wire dtypes."""
         policy = dist_moe.BlockScaledConfig()
         context, case_a, _, w13_EFD, w2_EDF = self._create_case(
             inference=True,
@@ -3229,6 +4002,131 @@ class DistMoeKernelTest(unittest.TestCase):
                 options=dist_moe.ExecutionOptions(validate_expert_ids=True),
             )
         self.assertEqual(actual_TD.shape, short_x_TD.shape)
+        for x_TD, ids_TK, scores_TK, error in (
+            (short_x_TD.half(), short_expert_ids_TK, short_scores_TK, "x_TD"),
+            (short_x_TD, short_expert_ids_TK.float(), short_scores_TK, "expert_ids"),
+            (short_x_TD, short_expert_ids_TK, short_scores_TK.half(), "scores"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(TypeError, error):
+                dist_moe.routed_experts(
+                    x_TD, ids_TK, scores_TK, prepared_w13, prepared_w2, context
+                )
+        with self.assertRaisesRegex(ValueError, "same CUDA device"):
+            dist_moe.routed_experts(
+                short_x_TD,
+                short_expert_ids_TK.cpu(),
+                short_scores_TK,
+                prepared_w13,
+                prepared_w2,
+                context,
+            )
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            dist_moe.routed_experts(
+                short_x_TD,
+                short_expert_ids_TK,
+                short_scores_TK.T.contiguous().T,
+                prepared_w13,
+                prepared_w2,
+                context,
+            )
+
+    def test_bf16_processing_preserves_offset_weights(self) -> None:
+        """Compare exact output and input gradients for misaligned BF16 hooks and views."""
+        _init_single_rank_nccl()
+        context, inputs, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        dy_TD = torch.randn_like(inputs[0])
+        run = partial(self._compact_weight_step, context, inputs, dy_TD)
+
+        shifted = partial(_offset_copy, offset=1)
+        expected = run(w13_EFD, w2_EDF)
+        for result in (
+            run(shifted(w13_EFD), shifted(w2_EDF)),
+            run(w13_EFD, w2_EDF, weights_preprocess_fn=shifted),
+        ):
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def test_bf16_forward_only_allows_reordered_hook_sources(self) -> None:
+        """Match forward output exactly when in-place accumulation is inactive."""
+        _init_single_rank_nccl()
+        ctx, inputs, _, up, down = self._create_case(inference=False)
+        reordered = down.mT.contiguous().mT
+        self.assertFalse(reordered.is_contiguous())
+        options = dist_moe.ExecutionOptions(
+            weights_preprocess_fn=torch.Tensor.contiguous, inplace_wgrad_accum=True
+        )
+        expected = dist_moe.routed_experts(*inputs, up, down, ctx)
+        for grad_enabled in (True, False):
+            with (
+                self.subTest(grad_enabled=grad_enabled),
+                torch.set_grad_enabled(grad_enabled),
+            ):
+                source = reordered.detach().requires_grad_(not grad_enabled)
+                actual = dist_moe.routed_experts(
+                    *inputs, up, source, ctx, options=options
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_bf16_rejects_misaligned_gradient_destinations(self) -> None:
+        """An invalid destination must leave both previous gradients unchanged."""
+        self._check_misaligned_gradient_destinations("native")
+
+    @_requires_helion()
+    def test_helion_rejects_misaligned_gradient_destinations(self) -> None:
+        """A native fallback must reject misalignment before either write."""
+        self._check_misaligned_gradient_destinations("helion")
+
+    def _check_misaligned_gradient_destinations(
+        self, backend: Literal["native", "helion"]
+    ) -> None:
+        """Verify both buffers before the first write for either kind of owner."""
+        _init_single_rank_nccl()
+        for inplace in (False, True):
+            for invalid in ("w13", "w2"):
+                with self.subTest(inplace=inplace, invalid=invalid):
+                    context, inputs, _, up, down = self._create_case(
+                        inference=False, backend=backend
+                    )
+                    up.requires_grad_()
+                    down.requires_grad_()
+                    targets = {}
+                    for name, weight in (("w13", up), ("w2", down)):
+                        offset = int(name == invalid)
+                        storage = weight.new_full((weight.numel() + offset,), 7.0)
+                        targets[name] = storage[offset:].view_as(weight)
+                    if inplace:
+                        up.grad, down.grad = targets["w13"], targets["w2"]
+                        options = dist_moe.ExecutionOptions(inplace_wgrad_accum=True)
+                    else:
+                        options = dist_moe.ExecutionOptions(
+                            wgrad_destination_fn=lambda name, *args, targets=targets: (
+                                targets[name],
+                                False,
+                            )
+                        )
+                    output = dist_moe.routed_experts(
+                        *inputs, up, down, context, options=options
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "128-byte alignment"):
+                        output.sum().backward()
+                    for value in targets.values():
+                        self.assertTrue(value.eq(7.0).all().item())
+
+    def test_bf16_backward_checks_rematerialized_weights(self) -> None:
+        """Reject FP32 weights returned when the BF16 hook runs again in backward."""
+        context, inputs, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        x_TD, ids_TK, scores_TK = inputs
+        preprocess = mock.Mock(side_effect=[w13_EFD, w2_EDF, w13_EFD.float(), w2_EDF])
+        out_TD = dist_moe.routed_experts(
+            x_TD.requires_grad_(),
+            ids_TK,
+            scores_TK,
+            w13_EFD,
+            w2_EDF,
+            context,
+            options=dist_moe.ExecutionOptions(weights_preprocess_fn=preprocess),
+        )
+        with self.assertRaisesRegex(TypeError, "compute weights must use"):
+            out_TD.backward(torch.ones_like(out_TD))
 
     def test_padding_routes_match_reference_forward_and_backward(self) -> None:
         """BF16/MXFP8 ignore mixed and fully padded routes in both passes."""
@@ -3985,9 +4883,89 @@ class DistMoeKernelTest(unittest.TestCase):
                             rtol=0,
                             atol=0,
                         )
-                # Captured outputs retain their graphs; release them before the
-                # next policy reuses the device and mutable context registry.
+                # On PyTorch 2.14, collecting old graph executables during
+                # the next capture invalidates it. Release any cycles here.
                 del output_TD, graph_args, graphed
+                gc.collect()
+                context.close()
+
+    @_requires_helion()
+    def test_helion_training_graph_reuses_saved_and_recomputed_slots(self) -> None:
+        """Replay two live slots with changed routing and both planner decisions.
+
+        Each output and all four gradients must exactly match uncaptured
+        execution. The first backward runs while the second slot is selected.
+        """
+        from dist_moe import _activation_buffer
+
+        for factor in (0.0, 1.0):
+            context, case_a, case_b, w13, w2 = self._create_case(
+                inference=False,
+                backend="helion",
+                num_activation_slots=2,
+                activation_slot_capacity_factor=factor,
+            )
+            try:
+                w13.requires_grad_()
+                w2.requires_grad_()
+                a = tuple(t.clone() for t in case_a)
+                b = tuple(t.clone() for t in case_b)
+                for x, _, scores in (a, b):
+                    x.requires_grad_()
+                    scores.requires_grad_()
+
+                def step():
+                    """Run two overlapping saved forwards and release their own slots."""
+                    ys = []
+                    for slot, args in enumerate((a, b)):
+                        context.select_activation_slot(slot, 1)
+                        ys.append(dist_moe.routed_experts(*args, w13, w2, context))
+                    results = []
+                    for y, (x, _, scores) in zip(ys, (a, b), strict=True):
+                        results.append(y)
+                        results.extend(
+                            torch.autograd.grad(
+                                y, (x, scores, w13, w2), torch.ones_like(y)
+                            )
+                        )
+                    return results
+
+                def inputs(reverse):
+                    """Load the two samples in either order at the original addresses."""
+                    first, second = (case_b, case_a) if reverse else (case_a, case_b)
+                    _copy_inputs(a, first)
+                    _copy_inputs(b, second)
+
+                expected = []
+                decisions = []
+                planner = _activation_buffer.get_forward_plan
+
+                def observe(*args, **kwargs):
+                    """Keep the actual device decisions from the uncaptured reference calls."""
+                    plan = planner(*args, **kwargs)
+                    decisions.append(plan.need_recompute)
+                    return plan
+
+                with mock.patch.object(_activation_buffer, "get_forward_plan", observe):
+                    for reverse in (False, True):
+                        inputs(reverse)
+                        expected.append([t.detach().clone() for t in step()])
+                self.assertEqual(
+                    [bool(t.item()) for t in decisions], [factor == 0.0] * 4
+                )
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = step()
+                for index in (0, 1, 0):
+                    inputs(bool(index))
+                    graph.replay()
+                    torch.testing.assert_close(
+                        captured, expected[index], atol=0, rtol=0
+                    )
+                    self.assertEqual(
+                        context.activation_buffer.moe_layer_id.tolist(), [0, 0]
+                    )
+            finally:
                 context.close()
 
     def test_mxfp8_inference_cuda_graph_has_no_autograd_state(self) -> None:
@@ -4419,7 +5397,11 @@ class DistMoeKernelTest(unittest.TestCase):
                 torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
     def test_bf16_modes_are_visible_to_non_strict_tracing(self) -> None:
-        """Trace BF16 training and inference through their registered ops."""
+        """Trace the registered BF16 ops and compare replay to eager bitwise.
+
+        Include an emulated Helion payload so storage setup stays outside
+        both non-strict tracing and the fake inference preflight.
+        """
 
         def bind_run(
             w13_EFD: torch.Tensor,
@@ -4445,19 +5427,26 @@ class DistMoeKernelTest(unittest.TestCase):
 
             return run
 
-        for inference, activation, block_major in (
-            (False, "swiglu", False),
-            (True, "swiglu", False),
-            (False, "situ_glu", False),
-            (True, "situ_glu", False),
-            (True, "swiglu", True),
-        ):
+        cases = [
+            (False, "swiglu", False, "native"),
+            (True, "swiglu", False, "native"),
+            (False, "situ_glu", False, "native"),
+            (True, "situ_glu", False, "native"),
+            (True, "swiglu", True, "native"),
+        ]
+        if _has_helion_dist_moe():
+            cases.append((True, "swiglu", False, "helion"))
+        for inference, activation, block_major, backend in cases:
             with self.subTest(
-                inference=inference, activation=activation, block_major=block_major
+                inference=inference,
+                activation=activation,
+                block_major=block_major,
+                backend=backend,
             ):
                 context, case_a, case_b, w13, w2 = self._create_case(
                     inference=inference,
                     activation=activation,
+                    backend=backend,
                 )
                 if block_major:
                     w13 = dist_moe.prepare_bf16_block_major_weight(w13)
@@ -4466,6 +5455,9 @@ class DistMoeKernelTest(unittest.TestCase):
                     for tensor in (case_a[0], case_a[2], w13, w2):
                         tensor.requires_grad_()
                 run = bind_run(w13, w2, context)
+                if inference:
+                    with FakeTensorMode(allow_non_fake_inputs=True):
+                        self.assertEqual(run(*case_a).shape, case_a[0].shape)
                 traced = make_fx(run)(*case_a)
                 targets = {
                     node.target
@@ -4510,7 +5502,18 @@ class DistMoeKernelTest(unittest.TestCase):
 
     def test_clip_statistics_are_graph_visible(self) -> None:
         """Clip counters are exact, optional, and visible to tracing and AC."""
-        context, case_a, _, w13, w2 = self._create_case(inference=False)
+        self._check_clip_statistics("native")
+
+    @_requires_helion()
+    def test_helion_clip_statistics_are_graph_visible(self) -> None:
+        """Verify the split stats call after Helion W13 gives exact counters and unchanged output under tracing."""
+        self._check_clip_statistics("helion")
+
+    def _check_clip_statistics(self, backend: Literal["native", "helion"]) -> None:
+        """Compare the counters and output exactly and check that tracing keeps the mutation."""
+        context, case_a, _, w13, w2 = self._create_case(
+            inference=False, backend=backend
+        )
         x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
         x_TD.copy_(
             torch.where(
@@ -4551,17 +5554,10 @@ class DistMoeKernelTest(unittest.TestCase):
             options=options,
         )
         torch.testing.assert_close(observed_TD, baseline_TD, rtol=0, atol=0)
-        torch.testing.assert_close(
-            stats_out_3,
-            _reference_swiglu_clip_stats(
-                x_TD,
-                topk_expert_ids_TK,
-                w13,
-                clip_limit=0.0,
-            ),
-            rtol=0,
-            atol=0,
+        expected_stats_3 = _reference_swiglu_clip_stats(
+            x_TD, topk_expert_ids_TK, w13, clip_limit=0.0
         )
+        torch.testing.assert_close(stats_out_3, expected_stats_3, rtol=0, atol=0)
         context.reset()
         traced = make_fx(
             lambda x_TD, topk_expert_ids_TK, topk_scores_TK: dist_moe.routed_experts(
@@ -4576,7 +5572,9 @@ class DistMoeKernelTest(unittest.TestCase):
         )(*case_a)
 
         context.reset()
-        traced(*case_a)
+        stats_out_3.fill_(-1)
+        torch.testing.assert_close(traced(*case_a), baseline_TD, rtol=0, atol=0)
+        torch.testing.assert_close(stats_out_3, expected_stats_3, rtol=0, atol=0)
         expected_total = case_a[0].shape[0] * case_a[1].shape[1] * w2.shape[2]
         self.assertEqual(stats_out_3[2].item(), expected_total)
         self.assertGreaterEqual(stats_out_3[0].item(), 0)
@@ -5715,6 +6713,253 @@ class DistMoeKernelTest(unittest.TestCase):
             )
         context.close()
 
+    def test_clamped_swiglu_nan_inputs_match_reference(self) -> None:
+        """Check exact BF16 values and NaN positions in the split gate and both gradients.
+
+        NaNs exercise the ordered clamp masks. Values at the limits check the
+        inclusive gradient convention, which ordinary random inputs rarely hit.
+        """
+        nan = float("nan")
+        x_TD = torch.tensor(
+            [[nan, 2, nan, 0, 7, 2]], device="cuda", dtype=torch.bfloat16
+        )
+        y_TD = torch.tensor(
+            [[1, nan, nan, 0, 7, -7]], device="cuda", dtype=torch.bfloat16
+        )
+        x_TD.requires_grad_()
+        y_TD.requires_grad_()
+        gate_TD = torch.where(x_TD.float() > 7, 7.0, x_TD.float())
+        # The native backward keeps both finite boundary gradients. Values
+        # beyond the interval and NaN contribute zero to the up gradient.
+        up_TD = torch.where(
+            (y_TD >= -7) & (y_TD <= 7),
+            y_TD.float(),
+            y_TD.detach().float().clamp(-7.0, 7.0),
+        )
+        expected_TD = (gate_TD * torch.sigmoid(1.702 * gate_TD) * (up_TD + 1.0)).to(
+            x_TD.dtype
+        )
+        grad_TD = torch.ones_like(expected_TD)
+        dx_TD, dy_TD = torch.autograd.grad(expected_TD, (x_TD, y_TD), grad_TD)
+
+        out_TD = swiglu_impl.swiglu_fwd(x_TD.detach(), y_TD.detach(), clamped=True)
+        gradients = swiglu_impl.swiglu_bwd(
+            grad_TD, x_TD.detach(), y_TD.detach(), clamped=True
+        )
+        torch.testing.assert_close(
+            (out_TD, *gradients),
+            (expected_TD, dx_TD, dy_TD),
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+
+    def test_clamped_swiglu_quantizers_preserve_nan_blocks(self) -> None:
+        """Compare fused MXFP8 gate and gradient producers to quantized split results.
+
+        Gate and up NaNs land in different scale blocks. Check every payload
+        and scale byte for the forward row and both gradient axes in Triton and CuTe.
+        """
+        x_TD = torch.full((128, 128), 2.0, dtype=torch.bfloat16, device="cuda")
+        y_TD = torch.ones_like(x_TD)
+        grad_TD = torch.ones_like(x_TD)
+        x_TD[0, 0] = float("nan")
+        y_TD[1, 32] = float("nan")
+        # The finite sigmoid rounds to one, so the BF16 split introduces no rounding.
+        h2_TD = swiglu_impl.swiglu_fwd(x_TD, y_TD, clamped=True, alpha=16.0)
+        dx_TD, dy_TD = swiglu_impl.swiglu_bwd(
+            grad_TD, x_TD, y_TD, clamped=True, alpha=16.0
+        )
+        dxy_T2D = torch.cat((dx_TD, dy_TD), dim=1)
+        self.assertTrue(h2_TD[0, 0].isnan() & h2_TD[1, 32].isnan())
+        self.assertEqual(h2_TD[-1, -1].item(), 4.0)
+        options = dict(
+            format_id=BlockScaledFormatId.MXFP8_E4M3.value,
+            axis_mask=(AxisMask.M | AxisMask.K).value,
+            scale_reduction_id=ScaleReduction.ONE_D.value,
+        )
+        triton_row = partial(
+            triton_quant.quantize_block_scaled,
+            format_id=options["format_id"],
+            layout_id=ScaleFactorLayoutId.NATURAL.value,
+            is_a=True,
+        )
+        cute_row = partial(
+            cute_quant.quantize_block_scaled,
+            format=_KernelBlockScaledFormat.MXFP8_E4M3,
+            layout=ScaleFactorLayout.NATURAL,
+        )
+        for quant, row in ((triton_quant, triton_row), (cute_quant, cute_row)):
+            forward = row(
+                x_TD,
+                producer_b=y_TD,
+                producer_id=BlockScaledProducer.SWIGLU_FWD.value,
+                clamped=True,
+                alpha=16.0,
+            )
+            axes = partial(quant.quantize_block_scaled_axes, **options)
+            backward = axes(
+                grad_TD,
+                producer_b=x_TD,
+                producer_c=y_TD,
+                producer_id=BlockScaledProducer.SWIGLU_BWD_DXY.value,
+                output_shape=dxy_T2D.shape,
+                source_cols=x_TD.size(1),
+                clamped=True,
+                alpha=16.0,
+            )
+            expected_axes = axes(dxy_T2D)
+            for axis, actual_axis, expected_axis in zip(
+                ("forward-row", "gradient-column", "gradient-row"),
+                (forward, *backward),
+                (row(h2_TD), *expected_axes),
+                strict=True,
+            ):
+                for part, actual, wanted in zip(
+                    ("payload", "scale"), actual_axis, expected_axis, strict=True
+                ):
+                    with self.subTest(backend=quant.__name__, axis=axis, part=part):
+                        torch.testing.assert_close(
+                            actual.view(torch.uint8),
+                            wanted.view(torch.uint8),
+                            rtol=0,
+                            atol=0,
+                        )
+
+    def test_block_scaled_clamped_nan_reaches_routed_output(self) -> None:
+        """Require exact NaN masks through quantization and fused expert epilogues.
+
+        A NaN in each expert's gate or up projection must reach every routed
+        output. Training also checks the input gradient through the two
+        backward pipelines. The interleaved inference path uses prepared W13.
+        """
+        _init_single_rank_nccl()
+        mx = dist_moe.BlockScaledFormat.MXFP8_E4M3
+        nv = dist_moe.BlockScaledFormat.NVFP4
+        for fmt, pipeline, inference in (
+            (mx, "staged", False),
+            (mx, "mega", False),
+            (mx, "mega", True),
+            (nv, "mega", True),
+        ):
+            policy = dist_moe.BlockScaledConfig(format=fmt, pipeline=pipeline)
+            context, inputs, _, w13_EFD, w2_EDF = self._create_case(
+                num_tokens=128,
+                activation="swiglu_clamped",
+                block_scaled=policy,
+                inference=inference,
+            )
+            x_TD, ids_TK, scores_TK = inputs
+            for row in (0, w2_EDF.size(2)):
+                with self.subTest(
+                    fmt=fmt, pipeline=pipeline, inference=inference, row=row
+                ):
+                    source_EFD = w13_EFD.clone()
+                    source_EFD[:, row, 0] = torch.nan
+                    if inference:
+                        up = dist_moe.prepare_block_scaled_weight(
+                            source_EFD, policy, inference=True, fuse_swiglu=True
+                        )
+                        down = dist_moe.prepare_block_scaled_weight(
+                            w2_EDF, policy, inference=True
+                        )
+                    else:
+                        up, down = source_EFD, w2_EDF
+                    x_TD.requires_grad_(not inference)
+                    out_TD = dist_moe.routed_experts(
+                        x_TD, ids_TK, scores_TK, up, down, context
+                    )
+                    self.assertTrue(out_TD.isnan().all().item())
+                    if not inference:
+                        (dx_TD,) = torch.autograd.grad(
+                            out_TD, x_TD, torch.ones_like(out_TD)
+                        )
+                        self.assertTrue(dx_TD.isnan().all().item())
+
+    def test_bf16_clamped_nan_training_paths_match_reference(self) -> None:
+        """Compare routed outputs and four gradients for NaN gate and up weights.
+
+        Trace the fused forward and backward, the split backward at F=2880,
+        and the split forward used for clip counters. Require identical NaN
+        positions and exact finite BF16 results for these unit inputs.
+        """
+        _init_single_rank_nccl()
+        for intermediate_dim, clip, expected_backward in (
+            (256, False, 1),
+            (2880, False, 0),
+            (256, True, 1),
+        ):
+            with self.subTest(intermediate_dim=intermediate_dim, clip=clip):
+                context, inputs, _, w13_EFD, w2_EDF = self._create_case(
+                    num_tokens=16,
+                    num_experts=2,
+                    top_k=1,
+                    hidden_dim=256,
+                    intermediate_dim=intermediate_dim,
+                    activation="swiglu_clamped",
+                    swiglu_alpha=16.0,
+                    inference=False,
+                )
+                try:
+                    x_TD, ids_TK, scores_TK = inputs
+                    with torch.no_grad():
+                        x_TD.fill_(1)
+                        scores_TK.fill_(1)
+                        w13_EFD.zero_()
+                        w13_EFD[:, 0, 0] = 2
+                        w13_EFD[:, intermediate_dim, 0] = 1
+                        w13_EFD[0, 0, 0] = float("nan")
+                        w13_EFD[1, intermediate_dim, 0] = float("nan")
+                        w2_EDF.copy_(
+                            torch.eye(
+                                256,
+                                intermediate_dim,
+                                device=x_TD.device,
+                                dtype=x_TD.dtype,
+                            )
+                        )
+                    leaves = (x_TD, scores_TK, w13_EFD, w2_EDF)
+                    for tensor in leaves:
+                        tensor.requires_grad_()
+                    refs = tuple(t.detach().clone().requires_grad_() for t in leaves)
+                    expected_TD = _reference_moe(
+                        refs[0], ids_TK, *refs[1:], clamped=True, swiglu_alpha=16.0
+                    )
+                    self.assertTrue(expected_TD.isnan().all())
+                    grad_TD = torch.ones_like(expected_TD)
+                    expected_TD.backward(grad_TD)
+                    options = dist_moe.ExecutionOptions(
+                        swiglu_clip_stats_out_3=torch.zeros(3, device=x_TD.device)
+                        if clip
+                        else None
+                    )
+                    with (
+                        _observe_calls(
+                            dist_grouped_gemm_impl, "dist_grouped_gemm_fprop_dispatch"
+                        ) as forward,
+                        _observe_calls(
+                            dist_grouped_gemm_impl,
+                            "dist_grouped_gemm_dgrad_swiglu_bwd_combine",
+                        ) as backward,
+                    ):
+                        actual_TD = dist_moe.routed_experts(
+                            *inputs, w13_EFD, w2_EDF, context, options=options
+                        )
+                        self.assertEqual(
+                            forward.call_args.kwargs["swiglu_h2"] is not None, not clip
+                        )
+                        actual_TD.backward(grad_TD)
+                        self.assertEqual(backward.call_count, expected_backward)
+                    torch.testing.assert_close(
+                        actual_TD, expected_TD, rtol=0, atol=0, equal_nan=True
+                    )
+                    for leaf, ref in zip(leaves, refs, strict=True):
+                        torch.testing.assert_close(
+                            leaf.grad, ref.grad, rtol=0, atol=0, equal_nan=True
+                        )
+                finally:
+                    context.close()
+
     def test_bf16_clamped_swiglu_matches_reference(self) -> None:
         """Clamped BF16 forward and backward match the PyTorch formula."""
         swiglu_alpha = 1.5
@@ -6390,6 +7635,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
         self,
         block_scaled: dist_moe.BlockScaledConfig | None,
         *,
+        backend: Literal["native", "helion"] = "native",
+        num_tokens: int = 128,
+        hidden_dim: int = 1024,
+        intermediate_dim: int = 1024,
+        num_experts: int = 4,
         options: dist_moe.ExecutionOptions | None = None,
         prepared_weights: bool = False,
         flattened_weights: bool = False,
@@ -6415,6 +7665,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
         """Run one precision through real peer dispatch and combine paths.
 
         Args:
+            backend: Expert kernel implementation selected for the call.
+            num_tokens: Physical token rows on each rank.
+            hidden_dim: Number of input and output features per token.
+            intermediate_dim: Number of expert features after the gate.
+            num_experts: Global expert count for both ranks.
             block_scaled: Low-precision policy, or ``None`` for BF16 with VMM.
             options: Optional per-invocation execution controls.
             prepared_weights: Whether to provide caller-owned quantized weights.
@@ -6446,14 +7701,13 @@ class DistMoeTwoRankTest(unittest.TestCase):
         rank = dist.get_rank()
         device = torch.device("cuda", rank)
         torch.cuda.set_device(device)
-        num_tokens, hidden_dim, intermediate_dim = 128, 1024, 1024
-        num_experts, top_k = 4, 2
+        top_k = 2
         num_local_experts = num_experts // self.world_size
         inference = inference or (
             block_scaled is not None
             and block_scaled.format is dist_moe.BlockScaledFormat.NVFP4
         )
-        prepared_weights = prepared_weights or inference
+        prepared_weights = prepared_weights or (inference and block_scaled is not None)
 
         # Every token selects one expert on each rank, forcing dispatch gather
         # and combine scatter to cross the NVLink peer mapping in both directions.
@@ -6465,14 +7719,16 @@ class DistMoeTwoRankTest(unittest.TestCase):
         ).to(torch.int64)
         if skewed_routing:
             # Half the tokens route both copies to rank zero's experts {0, 1};
-            # the rest alternate (0, 2) and (1, 3). Rank zero receives 384
-            # rows (1.5x balanced), 192 per expert.
+            # the rest use one expert per rank. The source ranks order the
+            # two local choices differently on odd tokens.
             local_token = torch.arange(num_tokens, device=device)
             first_expert = torch.where(
-                local_token < num_tokens // 2, 0, local_token % 2
+                local_token < num_tokens // 2, (local_token % 2) * rank, local_token % 2
             )
             second_expert = torch.where(
-                local_token < num_tokens // 2, 1, first_expert + num_local_experts
+                local_token < num_tokens // 2,
+                1 - first_expert,
+                first_expert + num_local_experts,
             )
             ids = torch.stack((first_expert, second_expert), dim=1).to(torch.int64)
         if rank == padding_rank:
@@ -6538,35 +7794,26 @@ class DistMoeTwoRankTest(unittest.TestCase):
             w13 = w13.detach()
             w2 = w2.detach()
 
-        common_config = {
-            "max_num_local_input_tokens": (
-                num_tokens if max_num_tokens is None else max_num_tokens
-            ),
-            "hidden_dim": hidden_dim,
-            "intermediate_dim": intermediate_dim,
-            "top_k": top_k,
-            "num_experts": num_experts,
-            "max_moe_layers_per_activation_slot": 1,
-            "activation": activation,
-            "swiglu_alpha": swiglu_alpha,
-            "swiglu_limit": swiglu_limit,
-            "situ_glu_gate_beta": situ_glu_gate_beta,
-            "situ_glu_up_beta": situ_glu_up_beta,
-            "wgrad_dtype": None if accumulate_execution else wgrad_dtype,
-        }
-        if block_scaled is None:
-            config = dist_moe.Config(
-                **common_config,
-                device_scratch_capacity_factor=device_scratch_capacity_factor,
-                activation_slot_bytes=None,
-            )
-        else:
-            config = dist_moe.Config(
-                **common_config,
-                device_scratch_capacity_factor=device_scratch_capacity_factor,
-                block_scaled=block_scaled,
-                inference=inference,
-            )
+        config = dist_moe.Config(
+            backend=backend,
+            max_num_local_input_tokens=num_tokens
+            if max_num_tokens is None
+            else max_num_tokens,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            num_experts=num_experts,
+            max_moe_layers_per_activation_slot=1,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+            situ_glu_gate_beta=situ_glu_gate_beta,
+            situ_glu_up_beta=situ_glu_up_beta,
+            wgrad_dtype=None if accumulate_execution else wgrad_dtype,
+            device_scratch_capacity_factor=device_scratch_capacity_factor,
+            block_scaled=block_scaled,
+            inference=inference,
+        )
         context = dist_moe.create_context(
             group=dist.group.WORLD,
             config=config,
@@ -6602,7 +7849,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
             if rank == padding_rank:
                 self.assertEqual(torch.count_nonzero(actual).item(), 0)
-            if skewed_routing:
+            if skewed_routing and not inference:
                 assert context.memory_plan is not None
                 capacity = context.memory_plan.total_scratch_capacity_rows
                 m_multiple_of = 0 if block_scaled is None else 128
@@ -6685,6 +7932,17 @@ class DistMoeTwoRankTest(unittest.TestCase):
             )
 
             if inference:
+                if backend == "helion" and block_scaled is None:
+                    reservation = context.memory_plan.inference_operand_bytes
+                    if reservation is not None:
+                        arena = context.activation_buffer
+                        self.assertEqual(
+                            arena.check_overflow().scratch_max_used, reservation
+                        )
+                        context.reset()
+                        self.assertEqual(
+                            arena.check_overflow().scratch_max_used, reservation
+                        )
                 return
 
             hook_counts = {"w13": 0, "w2": 0}
@@ -6835,6 +8093,429 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     )
         finally:
             context.close()
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_bf16_inference_exercises_peer_paths(self) -> None:
+        """Check Helion's BF16 peer route against the eager reference on two ranks.
+
+        Check both copies of the token count, IDs and BF16 input, the
+        direct gather, sorted fan-out and larger-context fallback. Compare
+        dense answers within BF16 tolerance and W2 destinations exactly.
+        """
+        from dist_moe._helion import bf16, bf16_routing
+
+        run = partial(
+            self._run_two_rank_numerics, None, backend="helion", inference=True
+        )
+        router = bf16._checked_direct_expert_rows
+        with (
+            _observe_calls(router, "run") as direct,
+            _observe_calls(bf16, "launch") as launches,
+            _observe_calls(bf16, "expert_rows") as experts,
+        ):
+            # Size the context above the mirrored route range. A smaller
+            # call must keep using its original bounded arena copy.
+            run(activation="situ_glu", padding_rank=1, max_num_tokens=129)
+            experts.assert_called_once()
+            direct.assert_called_once()
+            peer_words = direct.call_args.kwargs["peer_words"]
+            context, x = experts.call_args.args[:2]
+            self.assertIsNone(context.buffers.peer_input_TD)
+            self.assertEqual(peer_words.nbytes, x.nbytes)
+            self.assertEqual(
+                peer_words.data_ptr(), context._helion_activation_address_1.item()
+            )
+            projections = _kernel_calls(launches, "_project_mma_decode")
+            self.assertEqual(len(projections), 2)
+            self.assertEqual(
+                projections[0].args[1].data_ptr(), projections[1].args[1].data_ptr()
+            )
+
+            # All 256 slots fit the two local tables. This path gathers
+            # through the new addresses without first sorting or staging rows.
+            direct.reset_mock()
+            run(activation="situ_glu")
+            direct.assert_called_once()
+            context, x_TD, ids_TK = experts.call_args.args[:3]
+            self.assertIsNone(direct.call_args.kwargs["sorted_words"])
+            self.assertIsNone(direct.call_args.kwargs["peer_words"])
+            self.assertIs(direct.call_args.args[1], context.buffers.dispatch_ptrs)
+            self.assertTrue(torch.equal(context.buffers.peer_input_TD, x_TD))
+
+            # Two experts on the same rank receive the same token in this input.
+            # Its sorted rows feed W13 directly and reuse the gather buffer for W2.
+            direct.reset_mock()
+            launches.reset_mock()
+            run(
+                num_tokens=8,
+                max_num_tokens=16,
+                skewed_routing=True,
+                device_scratch_capacity_factor=2.0,
+            )
+            context, x_TD, ids_TK = experts.call_args.args[:3]
+            buffers = context.buffers
+            count_1, peer_ids_TK = buffers.peer_routes(ids_TK)
+            self.assertEqual(count_1.item(), x_TD.size(0))
+            self.assertTrue(torch.equal(peer_ids_TK, ids_TK.short()))
+            self.assertTrue(torch.equal(buffers.peer_input_TD[: x_TD.size(0)], x_TD))
+            self.assertIs(direct.call_args.args[0], buffers.routing_ptrs)
+            self.assertIs(direct.call_args.args[1], buffers.dispatch_ptrs)
+            direct.assert_called_once()
+            copy = direct.call_args.kwargs
+            self.assertEqual(copy["COPY_SLOTS"], 2)
+            self.assertIsNone(copy["peer_words"])
+            # The remaining peer_rows call scatters W2's result.
+            self.assertEqual(
+                [c.args[-1] for c in _kernel_calls(launches, "peer_rows")], [True]
+            )
+            w13 = _kernel_calls(launches, "_project_mma_decode")[0]
+            self.assertEqual(copy["sorted_words"].data_ptr(), w13.args[1].data_ptr())
+
+            direct.reset_mock()
+            launches.reset_mock()
+            experts.reset_mock()
+            with (
+                mock.patch.object(
+                    bf16_routing._placed.settings, "index_dtype", torch.int32
+                ),
+                _observe_calls(bf16_routing, "_launch") as placed,
+                _observe_calls(bf16, "swiglu_fwd") as split,
+            ):
+                run(
+                    activation="situ_glu",
+                    num_tokens=16,
+                    num_experts=8,
+                    hidden_dim=256,
+                    intermediate_dim=256,
+                    skewed_routing=True,
+                    device_scratch_capacity_factor=2.0,
+                )
+            direct.assert_called_once()
+            experts.assert_called_once()
+            split.assert_not_called()
+            placed.assert_called_once()
+            kernel, gated_RF, _, _, route_codes_EM, owners_RS, *_ = (
+                placed.call_args.args
+            )
+            self.assertEqual(kernel.fn.__name__, "_project_placed")
+            self.assertEqual(gated_RF.size(0), route_codes_EM.size(1))
+            w13 = _kernel_calls(launches, "_project_gated_mma")
+            self.assertEqual(len(w13), 1)
+            w13_input_RD = w13[0].args[1]
+            self.assertEqual((w13_input_RD.size(0), gated_RF.size(0)), (256, 256))
+            self.assertEqual(
+                direct.call_args.kwargs["sorted_words"].data_ptr(),
+                w13_input_RD.data_ptr(),
+            )
+            self.assertFalse(_kernel_calls(launches, "peer_rows"))
+            ids_TK = experts.call_args.args[2]
+            source_ids_TK = [torch.empty_like(ids_TK) for _ in range(self.world_size)]
+            dist.all_gather(source_ids_TK, ids_TK)
+            expert_ids_S = torch.cat(source_ids_TK).flatten()
+            expected_codes_EM = torch.full_like(route_codes_EM, -1)
+            expected_owners_RS = torch.full_like(owners_RS, -1)
+            first_expert = dist.get_rank() * route_codes_EM.size(0)
+            for index, codes_M in enumerate(expected_codes_EM):
+                slot_indices_L = torch.where(expert_ids_S == first_expert + index)[0]
+                codes_M[: slot_indices_L.numel()] = slot_indices_L
+                rows_L = torch.arange(
+                    slot_indices_L.numel(),
+                    device=owners_RS.device,
+                    dtype=owners_RS.dtype,
+                )
+                expected_owners_RS.view(-1)[slot_indices_L] = (
+                    index * codes_M.numel() + rows_L
+                )
+            self.assertTrue(torch.equal(route_codes_EM, expected_codes_EM))
+            self.assertTrue(torch.equal(owners_RS, expected_owners_RS))
+
+            # Eight local experts need more than 63 bits in the packed prefix.
+            direct.reset_mock()
+            launches.reset_mock()
+            with _observe_calls(bf16, "dist_dispatch_routing") as fallback:
+                run(num_experts=16)
+            fallback.assert_called_once()
+            direct.assert_not_called()
+            buffers = experts.call_args.args[0].buffers
+            self.assertIsNone(buffers.peer_input_TD)
+            self.assertIs(buffers.routing_ptrs, buffers.routing.buffer_ptrs_tensor)
+            self.assertIn(
+                "expert_offsets",
+                [call.args[0].fn.__name__ for call in launches.call_args_list],
+            )
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_bf16_short_w2_with_64_bit_indices(self) -> None:
+        """A 64-bit row index takes the split W2 scatter and matches dense inference."""
+        from dist_moe._helion import bf16, bf16_routing
+
+        with (
+            mock.patch.object(
+                bf16_routing._placed.settings, "index_dtype", torch.int64
+            ),
+            _observe_calls(bf16_routing, "_launch") as placed,
+            _observe_calls(bf16, "launch") as launches,
+        ):
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                inference=True,
+                num_tokens=7,
+                num_experts=8,
+                hidden_dim=256,
+                intermediate_dim=256,
+            )
+        placed.assert_not_called()
+        scatters = _kernel_calls(launches, "peer_rows")
+        self.assertEqual(len(scatters), 1)
+        self.assertIs(scatters[0].args[-1], True)
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_inference_gathers_inside_long_w13(self) -> None:
+        """Check a partial W13 tile with one fully padded peer.
+
+        Expert zero receives 4,097 rows. Compare the output to the oracle
+        within BF16 forward tolerances and check that inference reuses the
+        first expert offset without saving activations.
+        """
+        from dist_moe._helion import bf16
+
+        with _observe_calls(bf16, "launch") as launches:
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                num_tokens=8193,
+                inference=True,
+                activation="swiglu_clamped",
+                padding_rank=1,
+            )
+            joined = _kernel_calls(launches, "_gather_project_gated")
+            self.assertEqual(len(joined), 1)
+            args = joined[0].args
+            self.assertTrue(args[6].is_set_to(args[4][:1]))
+            self.assertIs(args[9], False)
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_bf16_training_exercises_peer_paths(self) -> None:
+        """Compare two-rank outputs and four gradients against the BF16 reference.
+
+        An inactive peer exercises masked gathers and repeated context use.
+        The second configuration checks FP32 parameter accumulation and identity.
+        A non-power-of-two count exercises training's wider packed routing range.
+        """
+        from dist_moe._helion import bf16_training
+        from dist_moe.kernels import grouped_gemm
+
+        with (
+            _observe_calls(bf16_training, "_launch") as launched,
+            _observe_calls(bf16_training, "grouped_bf16_gemm") as projected,
+        ):
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                activation="situ_glu",
+                padding_rank=1,
+                wgrad_dtype=torch.bfloat16,
+                repeat_execution=True,
+            )
+            self.assertTrue(projected.called)
+            self.assertTrue(
+                all("out" in call.kwargs for call in projected.call_args_list)
+            )
+            kernels = {call.args[0].fn.__name__ for call in launched.call_args_list}
+            self.assertTrue(
+                {
+                    "checked_peer_pack_routes",
+                    "_gather_save_words",
+                    "_gather_words",
+                    "_scatter_words",
+                    "_weight_gradient_rows_arena",
+                    "_publish_gate_gradients",
+                }
+                <= kernels
+            )
+        with _observe_calls(grouped_gemm, "grouped_gemm_wgrad") as wgrad:
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                activation="swiglu_clamped",
+                options=dist_moe.ExecutionOptions(inplace_wgrad_accum=True),
+                accumulate_execution=True,
+                parameter_grad_dtype=torch.float32,
+            )
+            self.assertTrue(
+                any(call.kwargs["output_accum"] for call in wgrad.call_args_list)
+            )
+
+        # Eight seven-bit fields fit. The inference block rounds 96 slots
+        # up to 128 and would need eight bits per expert.
+        with _observe_calls(bf16_training, "training_routes") as routed:
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                num_tokens=24,
+                num_experts=16,
+                hidden_dim=256,
+                intermediate_dim=256,
+            )
+            context, _, ids_TK = routed.call_args.args[:3]
+            self.assertIsNotNone(context.buffers.peer_routes(ids_TK))
+
+    @_requires_helion(2)
+    @partial(with_comms, conditional_capture=True)
+    def test_helion_long_training_graph_switches_recompute(self) -> None:
+        """Replay the long BF16 companion kernels with both activation-slot decisions.
+
+        The same graph first reads saved rows, then recomputes with all traffic
+        on one rank, then reads saved rows again. Every output and gradient
+        must match eager native execution bit for bit on each rank.
+        """
+        from dist_moe import _activation_buffer
+        from dist_moe._helion import bf16_training
+
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_tokens, hidden_dim, intermediate_dim = 4096, 256, 256
+        experts, top_k = 8, 2
+        torch.manual_seed(435 + rank)
+        bf16_values = partial(torch.randn, device=device, dtype=torch.bfloat16)
+        x_TD = bf16_values(num_tokens, hidden_dim).requires_grad_()
+        scores_TK = torch.rand(num_tokens, top_k, device=device).requires_grad_()
+        w13_EFD = (
+            bf16_values(experts // 2, 2 * intermediate_dim, hidden_dim)
+            .mul_(hidden_dim**-0.5)
+            .requires_grad_()
+        )
+        w2_EDF = (
+            bf16_values(experts // 2, hidden_dim, intermediate_dim)
+            .mul_(intermediate_dim**-0.5)
+            .requires_grad_()
+        )
+        grad_TD = torch.randn_like(x_TD)
+        balanced_TK = (
+            (rank * num_tokens + torch.arange(num_tokens, device=device)[:, None])
+            * top_k
+            + torch.arange(top_k, device=device)
+        ) % experts
+        concentrated_TK = torch.arange(top_k, device=device).expand(num_tokens, top_k)
+        ids_TK = balanced_TK.clone()
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            num_experts=experts,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=2.0,
+            activation_slot_capacity_factor=1.0,
+            wgrad_dtype=torch.bfloat16,
+        )
+        native = dist_moe.create_context(
+            group=dist.group.WORLD, device=device, config=config
+        )
+        helion = dist_moe.create_context(
+            group=dist.group.WORLD,
+            device=device,
+            config=dataclasses.replace(config, backend="helion"),
+        )
+
+        def step(ctx):
+            """Return the public forward and all four functional gradients."""
+            y_TD = dist_moe.routed_experts(
+                x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, ctx
+            )
+            return (
+                y_TD.detach(),
+                *torch.autograd.grad(y_TD, (x_TD, scores_TK, w13_EFD, w2_EDF), grad_TD),
+            )
+
+        need_recompute_1 = torch.empty(1, dtype=torch.bool, device=device)
+        planner = _activation_buffer.get_forward_plan
+        launch = bf16_training._launch
+        kernels = []
+        renewal = []
+
+        def note_plan(*args, **kw):
+            """Sample the actual device decision on every graph replay."""
+            plan = planner(*args, **kw)
+            need_recompute_1.copy_(plan.need_recompute)
+            return plan
+
+        def note_launch(kernel, *args):
+            """Observe the real companion and the gradient gate's H2 destination."""
+            kernels.append(kernel.fn.__name__)
+            if kernel.fn.__name__ == "_publish_gate_gradients":
+                renewal.append(args[4] is not None)
+            return launch(kernel, *args)
+
+        try:
+            step(native)
+            step(helion)
+            graph = torch.cuda.CUDAGraph()
+            with (
+                mock.patch.object(_activation_buffer, "get_forward_plan", note_plan),
+                mock.patch.object(bf16_training, "_launch", note_launch),
+                torch.cuda.graph(graph),
+            ):
+                captured = step(helion)
+            self.assertIn("_gather_project_gated_arena", kernels)
+            self.assertIn("_gather_project", kernels)
+            self.assertEqual(renewal, [True])
+            self.assertEqual(kernels.count("_weight_gradient_rows_arena"), 2)
+            self.assertLess(
+                kernels.index("_publish_gate_gradients"),
+                kernels.index("_weight_gradient_rows_arena"),
+            )
+
+            for route_TK, recompute in (
+                (balanced_TK, False),
+                (concentrated_TK, True),
+                (balanced_TK, False),
+            ):
+                ids_TK.copy_(route_TK)
+                expected = step(native)
+                eager = step(helion)
+                graph.replay()
+                self.assertEqual(need_recompute_1.item(), recompute)
+                torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+                torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+                self.assertEqual(helion.activation_buffer.moe_layer_id.tolist(), [0])
+            del captured, graph
+        finally:
+            helion.close()
+            native.close()
+
+    @_requires_helion(2)
+    @with_comms
+    def test_helion_training_places_long_routes_after_saved_tensor_copy(self) -> None:
+        """Compare the staged, owner-checked projections to a two-rank BF16 reference.
+
+        Cloning saved tensors ensures backward reconstructs each owner from the
+        registered pointer arrays. Forward and all four gradients use the same
+        thresholds as native BF16, including a peer with only padded routes.
+        """
+        from dist_moe._helion import bf16_routing
+
+        with (
+            torch.autograd.graph.saved_tensors_hooks(
+                lambda tensor: tensor.detach().clone(), lambda tensor: tensor
+            ),
+            _observe_calls(bf16_routing, "_launch") as launched,
+        ):
+            self._run_two_rank_numerics(
+                None,
+                backend="helion",
+                num_tokens=288,
+                wgrad_dtype=torch.bfloat16,
+                padding_rank=1,
+            )
+            names = [call.args[0].fn.__name__ for call in launched.call_args_list]
+            self.assertEqual(names.count("compact"), 1)
+            self.assertEqual(names.count("_project_placed"), 2)
 
     @with_comms
     def test_forward_and_backward_exercise_peer_paths(self) -> None:

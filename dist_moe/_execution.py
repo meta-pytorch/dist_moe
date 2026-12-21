@@ -100,14 +100,28 @@ class ExecutionOptions:
     Args:
         inplace_wgrad_accum: Fuse serialized WGRAD contributions into the
             standard ``parameter.grad`` buffer. The registered backward
-            operation receives that local buffer explicitly.
+            operation receives that local buffer explicitly. The native BF16
+            WGRAD kernel requires 128-byte-aligned destination buffers.
         wgrad_parameter_owners: Optional outer parameters that own W13 and W2
             gradients when the compute tensors are local views. Execution
             retains only weak references to these parameters.
         weights_preprocess_fn: Materialize BF16 compute weights from compact
             source weights in forward and again immediately before backward.
+            Both BF16 and block-scaled calls pass each original source with
+            its original shape. Block-scaled calls previously grouped
+            flattened and gate-axis sources before calling this hook.
             It must be deterministic and return a contiguous CUDA tensor on
             the source device with a shape accepted for the same projection.
+            Autograd does not differentiate through this hook. By default,
+            Dist-MoE returns the logical weight gradient in the source shape.
+            This assumes the hook preserves element order and has identity
+            derivative. For the same element count, ``wgrad_postprocess_fn``
+            can return a corrected gradient. A trainable source with a
+            different element count requires an external gradient destination
+            or a postprocess hook that consumes the gradient and returns
+            ``None``. Neither is needed for a frozen source or inference.
+            In-place accumulation requires contiguous sources and parameter
+            owners with the same element order.
         experts_output_postprocess: Optional deterministic callable applied to
             each route-wise expert output before score weighting and top-k
             reduction, or ``RMSNormPostprocess`` for fused RMSNorm plus top-k
@@ -130,7 +144,8 @@ class ExecutionOptions:
             It receives the projection name, grouped output shape, dtype, and
             device. It returns a contiguous tensor with that exact shape,
             dtype, and device plus whether the kernel should overwrite or
-            accumulate into its existing contents. The callback owns and
+            accumulate into its existing contents. Native BF16 destinations
+            must be 128-byte aligned. The callback owns and
             exposes that mutated destination, so WGRAD is not returned to
             autograd.
         validate_expert_ids: Whether routing publication checks every expert ID
@@ -260,10 +275,10 @@ class PreparedWeight:
             E4M3 values; NVFP4 stores two packed E2M1 values per byte.
         fprop_scale: Contiguous CUDA scale storage in the blocked layout
             consumed directly by the FPROP kernel.
-        dgrad_data: Contiguous transposed MXFP8 E4M3 DGRAD qdata. It is required
-            for MXFP8 training and absent for inference-only NVFP4.
-        dgrad_scale: Contiguous blocked DGRAD scales with the orientation
-            matching ``dgrad_data``; absent for NVFP4.
+        dgrad_data: The same E4M3 qdata object as ``fprop_data`` for MXFP8
+            training. Absent for inference.
+        dgrad_scale: Separate contiguous blocked scales for the MXFP8
+            DGRAD orientation. Absent for inference.
         global_scale: Optional per-expert FP32 global scale required by NVFP4.
         global_scale_inv: Optional precomputed reciprocal of ``global_scale``.
             Fused NVFP4 inference consumes this directly so CUDA graph replay
@@ -336,6 +351,25 @@ class PreparedWeight:
             object.__setattr__(prepared, name, value)
         return prepared
 
+    def _operands(self) -> tuple[torch.Tensor | None, ...]:
+        """Return the kernel operands in dispatcher order, excluding the logical source."""
+        return (
+            self.fprop_data,
+            self.fprop_scale,
+            self.dgrad_data,
+            self.dgrad_scale,
+            self.global_scale,
+            self.global_scale_inv,
+        )
+
+    def _validate_device(self, device: torch.device) -> None:
+        """Reject a foreign data or scale buffer before publishing or refilling weights."""
+        for operand in self._operands():
+            if operand is not None and operand.device != device:
+                raise ValueError(
+                    f"prepared weight operands must be on {device}, got {operand.device}"
+                )
+
     def storage_tensors(self) -> tuple[torch.Tensor, ...]:
         """Return one representative tensor per owned quantized storage.
 
@@ -347,17 +381,9 @@ class PreparedWeight:
         Returns:
             Unique data, scale, and global-scale storage representatives.
         """
-        tensors = (
-            self.fprop_data,
-            self.fprop_scale,
-            self.dgrad_data,
-            self.dgrad_scale,
-            self.global_scale,
-            self.global_scale_inv,
-        )
         unique_tensors: list[torch.Tensor] = []
         unique_storages: list[torch.UntypedStorage] = []
-        for tensor in tensors:
+        for tensor in self._operands():
             if tensor is None:
                 continue
             storage = tensor.untyped_storage()
@@ -643,6 +669,8 @@ def _resolve_parameter_grad_destinations(
     w13_shape: torch.Size,
     w2_shape: torch.Size,
     output_dtype: torch.dtype | None,
+    *,
+    allow_partial: bool = False,
 ) -> tuple[_WgradDestination, _WgradDestination]:
     """Resolve matching W13 and W2 parameter-gradient destinations.
 
@@ -651,13 +679,14 @@ def _resolve_parameter_grad_destinations(
         w13_shape: Grouped W13 kernel output shape.
         w2_shape: Grouped W2 kernel output shape.
         output_dtype: Optional dtype selected by ``Config.wgrad_dtype``.
+        allow_partial: Whether eager backward can reuse each buffer independently.
 
     Returns:
         Both validated destinations with one shared WGRAD dtype.
 
     Raises:
-        RuntimeError: If W13 and W2 resolve to different dtypes. Both
-            destinations are validated before either kernel can mutate state.
+        RuntimeError: If the dtypes differ or a gradient to be reused has
+            a noncontiguous owner. Both are checked before either write.
     """
     destinations = (
         _resolve_parameter_grad(parameter_refs[0], w13_shape, output_dtype),
@@ -665,6 +694,15 @@ def _resolve_parameter_grad_destinations(
     )
     if destinations[0].dtype != destinations[1].dtype:
         raise RuntimeError("W13 and W2 parameters resolve to different WGRAD dtypes")
+    # Autograd maps a contiguous view back to its owner. Registered
+    # backward only writes directly when it can reuse both buffers.
+    if allow_partial or all(dst.accumulate for dst in destinations):
+        for dst in destinations:
+            assert dst.parameter is not None
+            if dst.accumulate and not _local_tensor(dst.parameter).is_contiguous():
+                raise RuntimeError(
+                    "in-place WGRAD accumulation requires a contiguous parameter"
+                )
     return destinations
 
 
@@ -798,6 +836,7 @@ def _resolve_wgrad_destinations(
             w13_EFD.shape,
             w2_EDF.shape,
             output_dtype,
+            allow_partial=True,
         )
     if destination_fn is None:
         return None
@@ -815,6 +854,55 @@ def _resolve_wgrad_destinations(
             output_dtype,
         ),
     )
+
+
+def _compact_wgrad_sources(
+    w13_source: torch.Tensor,
+    w2_source: torch.Tensor,
+    w13_compute: torch.Tensor,
+    w2_compute: torch.Tensor,
+    *,
+    save_for_backward: bool,
+    has_destination: bool,
+    postprocess: WgradPostprocessFn | None,
+) -> tuple[WgradName, ...]:
+    """Identify trainable sources whose logical WGRAD must be consumed by a hook."""
+    if not save_for_backward or has_destination:
+        return ()
+    compact: list[WgradName] = []
+    weights: tuple[tuple[WgradName, torch.Tensor, torch.Tensor], ...] = (
+        ("w13", w13_source, w13_compute),
+        ("w2", w2_source, w2_compute),
+    )
+    for name, source, compute in weights:
+        if source.requires_grad and source.numel() != compute.numel():
+            if postprocess is None:
+                raise ValueError(
+                    f"trainable {name} source has {source.numel()} elements but its "
+                    f"compute weight has {compute.numel()}; use a WGRAD destination "
+                    "or a WGRAD postprocess hook that consumes the gradient"
+                )
+            compact.append(name)
+    return tuple(compact)
+
+
+def _source_wgrad(
+    name: WgradName,
+    gradient: torch.Tensor | None,
+    shape: torch.Size | None,
+    *,
+    return_to_source: bool,
+    compact_sources: tuple[WgradName, ...],
+) -> torch.Tensor | None:
+    """Return a functional source gradient after the external WGRAD hooks have run."""
+    if not return_to_source or gradient is None:
+        return None
+    if name in compact_sources:
+        raise ValueError(
+            f"wgrad_postprocess_fn must return None to consume the logical {name} "
+            "gradient for a trainable source with a different element count"
+        )
+    return gradient if shape is None else gradient.view(shape)
 
 
 def _postprocess_wgrad(

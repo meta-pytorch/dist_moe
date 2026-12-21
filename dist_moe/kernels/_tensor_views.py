@@ -9,6 +9,20 @@
 import torch
 
 
+def _read_only_kernel_input(tensor: torch.Tensor) -> torch.Tensor:
+    """Borrow ordinary COW data without exposing the caller's mutable pointer to a launcher."""
+    # FakeTensor and other wrapper subclasses supply their own storage semantics.
+    if type(tensor) in (torch.Tensor, torch.nn.Parameter) and torch._C._is_cow_tensor(
+        tensor
+    ):
+        # DLPack represents physical values; preserve any deferred value transformations first.
+        source = tensor.detach().resolve_conj().resolve_neg()
+        return torch.from_dlpack(
+            source.__dlpack__(stream=-1, max_version=(1, 0), read_only=True)
+        )
+    return tensor
+
+
 def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return whether two tensors address the same logical view."""
     return (
