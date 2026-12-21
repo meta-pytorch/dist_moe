@@ -173,3 +173,24 @@ compute capability and package versions, and marks the frozen-provider check
 `Not Verified`. If NVLink counters are unavailable on that GPU, the NVLink
 bandwidth record is `Failed` instead of failing the case. These results are not
 comparable to the accepted GB300 records.
+
+## Optional d4096 training jobs
+
+A second, opt-in manifest holds staged MXFP8 training of one routed layer with
+hidden and intermediate width 4096, top-8 routing and four experts per GPU at
+every group size, so each GPU does the same expert work at 4, 16, 32 and 64
+GPUs. The cases use fast math.
+
+```bash
+python -m benchmarks.isolated.run --render d4096-manifest.json --d4096-ladder
+```
+
+| Manifest job (`--job`) | GPUs | Tokens per GPU | Imbalance | Cases |
+|---|---:|---:|---|---:|
+| `isolated-d4096-training-ep4` | 4 | 16,384 | 1 | 1 |
+| `isolated-d4096-training-ep16` | 16 | 16,384 | 1, 4, 8 | 3 |
+| `isolated-d4096-training-ep32` | 32 | 16,384 | 1, 4, 8 | 3 |
+| `isolated-d4096-training-ep64` | 64 | 16,384 | 1, 4, 8 | 3 |
+| `isolated-d4096t4k-training-ep4` | 4 | 4,096 | 1 | 1 |
+
+Launch them like the required jobs, with `MANIFEST=d4096-manifest.json`.

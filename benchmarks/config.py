@@ -388,3 +388,51 @@ def campaign_jobs(
                 name = f"{'smoke-' if smoke else ''}{scope}-{mode}-ep{ep}"
                 jobs.setdefault(name, []).extend(selected)
     return jobs
+
+
+# A routed layer with 16,384 tokens per GPU, hidden and intermediate width 4096,
+# top-8 and 4 experts per GPU at every group size, so every GPU does the same
+# expert work at 4, 16, 32 and 64 GPUs. Staged MXFP8 training with fast math.
+D4096_LADDER = (
+    (4, (1.0,)),
+    (16, (1.0, 4.0, 8.0)),
+    (32, (1.0, 4.0, 8.0)),
+    (64, (1.0, 4.0, 8.0)),
+)
+# The same layer with 4,096 tokens per GPU (32,768 rows at balanced routing).
+D4096_T4K_LADDER = ((4, (1.0,)),)
+
+
+def d4096_shape(ep: int, tokens: int = 16384) -> Shape:
+    """Return the d4096 layer for one group size (4 experts per GPU)."""
+    tag = "d4096" if tokens == 16384 else f"d4096t{tokens // 1024}k"
+    return Shape(f"{tag}_e{4 * ep}_k8", tokens, 4096, 4096, 4 * ep, 8)
+
+
+def d4096_ladder_jobs() -> dict[str, list[Case]]:
+    """Expand the opt-in d4096 training jobs, one per group size."""
+    jobs = {}
+    ladders = [(16384, "d4096", D4096_LADDER), (4096, "d4096t4k", D4096_T4K_LADDER)]
+    for tokens, tag, ladder in ladders:
+        for ep, imbalances in ladder:
+            jobs[f"isolated-{tag}-training-ep{ep}"] = _d4096_cases(
+                ep, tokens, imbalances
+            )
+    return jobs
+
+
+def _d4096_cases(ep: int, tokens: int, imbalances: tuple) -> list[Case]:
+    """One case at each imbalance."""
+    return [
+        Case(
+            d4096_shape(ep, tokens),
+            "training",
+            "mxfp8",
+            "staged",
+            ep,
+            "single_layer",
+            imbalance,
+            fast_math=True,
+        )
+        for imbalance in imbalances
+    ]

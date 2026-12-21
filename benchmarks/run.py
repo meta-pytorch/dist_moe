@@ -14,7 +14,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from .config import campaign_jobs, Case, compilation_key, load_shapes
+from .config import campaign_jobs, Case, compilation_key, d4096_ladder_jobs, load_shapes
 from .metrics import (
     artifact_digest,
     effective_hbm_bandwidth,
@@ -120,6 +120,33 @@ def render_campaign(
                 "validation_only": [c.identifier for c in fit],
                 "batches": list(batches.values()),
             }
+    write_json(output, manifest)
+    return manifest
+
+
+def render_d4096_ladder(output: Path) -> dict:
+    """Write the opt-in d4096 training jobs (4 to 64 GPUs) as their own manifest."""
+    manifest = {
+        "provenance": {
+            "note": "d4096 layer: 16,384 (d4096) or 4,096 (d4096t4k) tokens per GPU, "
+            "hidden/intermediate 4096, top-8, 4 experts per GPU; staged MXFP8 "
+            "training, fast math"
+        },
+        "shape_file_sha256": None,
+        "jobs": {},
+        "scope": "isolated",
+    }
+    for name, cases in d4096_ladder_jobs().items():
+        batches = {}
+        for case in cases:
+            batches.setdefault(repr(compilation_key(case)), []).append(case.identifier)
+        manifest["jobs"][name] = {
+            "ep": cases[0].ep,
+            "smoke": False,
+            "cases": {c.identifier: c.to_dict() for c in cases},
+            "validation_only": [],
+            "batches": list(batches.values()),
+        }
     write_json(output, manifest)
     return manifest
 
@@ -402,6 +429,11 @@ def main() -> None:
         default=Path(__file__).parent / "configs/mok_default.json",
     )
     parser.add_argument("--render", type=Path)
+    parser.add_argument(
+        "--d4096-ladder",
+        action="store_true",
+        help="with --render: write only the opt-in d4096 training jobs (4 to 64 GPUs)",
+    )
     parser.add_argument("--scope", choices=("isolated", "comparison"))
     parser.add_argument("--backend", choices=("dist_moe", "mok"))
     parser.add_argument("--mxfp8-fast-math", action="store_true")
@@ -421,6 +453,11 @@ def main() -> None:
         help="Numerical and memory execution only; never performance evidence",
     )
     args = parser.parse_args()
+    if args.render and args.d4096_ladder:
+        manifest = render_d4096_ladder(args.render)
+        counts = {name: len(job["cases"]) for name, job in manifest["jobs"].items()}
+        print(counts)
+        return
     if args.render:
         manifest = render_campaign(
             args.shapes,
