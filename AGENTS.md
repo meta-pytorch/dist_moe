@@ -13,6 +13,8 @@ code names.
   and the public `dist_moe.routed_experts()` entry point.
 - `dist_moe/_execution.py` and `dist_moe/_blockscaled.py` implement BF16 and
   block-scaled orchestration respectively.
+- `dist_moe/_helion/` adapts the public execution paths to the kernels and
+  presets shipped by `helion.dist_moe`.
 - `docs/*_execution.md` explain complete forward/backward call chains.
 - `docs/*_kernel_design.md` explain kernel arithmetic, layouts, and scheduling.
 - `docs/memory_planner.md`, `docs/vmm.md`, and
