@@ -30,11 +30,96 @@ The activation buffer is not CUDA managed memory. With VMM, one stable virtual
 address range is backed by explicit device, host, and device physical sections.
 Pages do not migrate and the CPU never participates in an execution-time copy.
 
+With `backend="helion"`, real and emulated symmetric buffers each reserve a 256-byte
+prefix outside the activation plan. The context owns each full allocation.
+Peer pointers and typed views start after the prefix so Helion can use a
+flat grid for projections with explicit peer synchronization.
+
+The Helion activation allocation holds the saved values
+used by the registered operation. Separate small device tensors hold their
+offsets. The expert kernels also
+allocate private PyTorch CUDA tensors for routed inputs, projections and
+gradients. Budget their peak HBM usage **in addition to** the activation
+allocation and the symmetric buffers. Captured graphs retain their private
+allocator pools for replay.
+
+For BF16, let `P` be the physical projection row capacity, rounded to 128 or
+256 rows for the selected GEMM. A private `[P, D]` input or down-projection
+costs `2 * P * D` bytes. A `[P, 2F]` gate/up projection costs `4 * P * F`
+bytes, and a separate `[P, F]` activation costs `2 * P * F` bytes. Some paths
+reuse the input rows for the activation or place the down-projection directly
+in peer slots. Backward can also hold private gradient rows. For example, a
+single `[24576, 3072]` BF16 tensor occupies 144 MiB.
+
+On a compact two-rank route with 256 input and intermediate features,
+the sorted input and the gated W13 result each use a `[256, 256]` BF16
+buffer (128 KiB per rank). W13 applies its gate before storing; W2
+consumes that result and writes directly to its peer slots. Two private
+int32 tables take `1024 * local_experts` bytes for route codes and
+`8 * tokens_per_rank * top_k` bytes for owners. An explicit 64-bit
+index setting uses the split projection and scatter instead.
+
+On two real ranks with more than 1,024 total input slots, the placement
+path can write results directly to their owners. It requires a receive
+capacity of at least 256 rows per local expert and signed 32-bit indices
+for its tables, weights, input rows and peer destinations. Forward checks
+the W2 reduction width. Backward checks the doubled W13 width when it
+reconstructs placement for the input gradient.
+Its two private int32 tables cost `4 * local_experts * round_up(capacity, 256)`
+bytes for route codes and `8 * tokens_per_rank * top_k` bytes for slot owners
+on each rank. For 512 local experts and capacity 131,072, the route codes
+alone occupy 256 MiB per rank.
+
+To measure peak allocated HBM, prepare the inputs and context, record
+`torch.cuda.memory_allocated(device)`, then call `torch.cuda.reset_peak_memory_stats(device)`
+before the forward, backward or graph capture of interest. Subtract the
+recorded starting value from `torch.cuda.max_memory_allocated(device)` after
+the step to obtain its additional peak allocation. To include allocator
+segments retained for reuse, also subtract the starting
+`torch.cuda.memory_reserved(device)` from `torch.cuda.max_memory_reserved(device)`.
+With PyTorch's native allocator, `torch.cuda.memory_snapshot()` exposes
+the segment sizes and private pool IDs. Sum `total_size` for segments whose
+`segment_pool_id` matches `graph.pool()` to measure one captured graph's pool.
+
+Block-scaled experts also hold rank-private route placement, quantized
+payloads and scales. NVFP4 stores two E2M1 values per payload byte
+and a scale byte for each group of 16. The MXFP8 projection uses one byte per E4M3 value
+plus one scale byte per group of 32. The gate/up projection can also
+materialize BF16 rows before requantization. These workspace sizes use
+a separate slab for each local expert. Its height is
+`R = round_up(min(receive_capacity, ep_size * tokens_per_rank), 128)`.
+For `E` local experts, a private FP8 operand of width `D` costs
+`E * R * D` payload bytes plus its scales. A separate BF16 gate/up
+projection of width `2F` costs `4 * E * R * F` bytes. With four local
+experts, 24,576 rows and `D = F = 3072`, these are 288 MiB and 1,152 MiB,
+respectively. Backward can keep row- and column-quantized operands and an
+FP32 temporary for weight-gradient accumulation. Use the live device plan
+together with the allocator measurement when budgeting those stages.
+
+With `backend="helion"`, each functional MXFP8 weight gradient reads a
+column-quantized operand on a context-owned stream. For W2 its width is
+`F`, and for W13 its width is `D`.
+The larger operand and its scales occupy `E * R * max(D, F) * 33 / 32` bytes,
+or 297 MiB in the example above. Freed blocks may remain reserved for that
+stream or its captured graph. The additional reserved memory depends on
+segment rounding, reuse between projections, and the other live allocations.
+With the dimensions above on two GB300s, the native PyTorch allocator's
+per-rank eager peak reserved memory rose by 3,030 MiB over its starting
+point when weight and input gradients ran serially and by 3,052 MiB when
+they overlapped. The captured graph's private pool reserved 3,628 and
+3,650 MiB per rank, respectively. In both runs, per-rank eager peak
+allocated memory rose by 2,465 MiB.
+
+The bounded two-rank BF16 inference route reserves part of its existing
+scratch prefix for a peer input. `inference_operand_bytes` records that
+reservation and `check_overflow()` counts it after context creation and reset.
+Helion currently requires device-resident scratch. Plans that would map
+overflow scratch to host memory require the native backend.
+
 <a id="build-and-inspect-a-plan"></a>
 ## Build and inspect a plan
 
-`dist_moe.plan_memory(config, ep_size, device=...)` is the source of truth for
-the allocation. It derives:
+`dist_moe.plan_memory(config, ep_size, device=...)` sizes the context-owned activation allocation. It derives:
 
 ```text
 balanced_recv_rows = max_num_local_input_tokens * top_k
@@ -64,8 +149,8 @@ reimplementing this topology-aware calculation.
 also resolves CUDA VMM granularity, physical section padding, and the allocator
 size-class adjustment used by `dist_moe.create_context()`.
 
-For device-only Mega inference, a device-resolved plan also reserves the physical operand
-layout needed by the inference kernels. This includes row-quantized X/H2,
+For device-only native Mega inference, a device-resolved plan also reserves
+the physical operand layout used by the native kernels. This includes row-quantized X/H2,
 blocked scale pages, tile tails, H1 and kernel metadata. Concatenated weights
 require full BF16 H1 storage; fused gate/up inference needs only an H1
 descriptor placeholder because it produces H2 directly.
@@ -79,6 +164,11 @@ than the largest T. Receive capacity remains the original hard routing bound.
 VMM inference instead retains GPU-planned byte offsets and device tensor maps,
 so `inference_operand_bytes` remains `None`. This preserves packing into the
 hot device-backed suffix before host overflow is used.
+
+Helion block-scaled inference allocates its expert operands separately.
+Its `inference_operand_bytes` is `None` even with a resolved device. The
+private CUDA tensors add to the baseline context scratch allocation
+selected by the pipeline.
 
 For example, `max_num_local_input_tokens=4096`, `top_k=8`, EP 16, device
 factor 1.5, and total factor 16 produce 32,768 balanced rows, 49,152
@@ -271,8 +361,16 @@ the final local per-expert counts and any grouped-GEMM row padding are known,
 the routing prefix or direct-decode kernel prints the required and available
 rows and traps if the total capacity is exceeded. This happens before final
 routing offsets or pointers are published, so downstream kernels cannot use an
-out-of-bounds scratch plan. The check adds no launch, allocation, collective,
-or synchronization. It is rank-local: the overflowing rank reports the cause,
+out-of-bounds scratch plan. Native checks inside the routing launch.
+On multiple ranks, Helion block-scaled routing validates the peer token
+headers before generating final routing tables. Short two-rank block-scaled
+inference can build those tables in the same CTA that validates the headers
+and checks the padded receive extent. The gather then reads the published
+wire buffers directly. Other short routes use a separate preflight. It
+checks only the headers when the topology proves that all padded rows fit.
+The chunked route checks the private snapshot's validity and padded counts
+before placement. These checks require no additional collective or host
+synchronization. A capacity failure is rank-local: the overflowing rank reports the cause,
 while peers may time out or be terminated by the job supervisor. The failed
 CUDA context cannot be reused.
 

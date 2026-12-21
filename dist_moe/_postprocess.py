@@ -13,7 +13,7 @@ from typing import Callable
 
 import torch
 
-from .kernels._tensor_views import _views_overlap
+from .kernels._tensor_views import _read_only_kernel_input, _views_overlap
 
 _ExpertsOutputPostprocessFn = Callable[[torch.Tensor], torch.Tensor]
 
@@ -780,6 +780,7 @@ def _resolve_experts_output_postprocess_fn(
     topk_scores_TK: torch.Tensor,
     inference_mode: bool,
     zero_out_padded_callback_inputs: bool = False,
+    helion_inference_reducer: bool = False,
 ) -> _ResolvedExpertsPostprocess:
     """Resolve the public postprocess value to straight-line execution hooks.
 
@@ -792,6 +793,7 @@ def _resolve_experts_output_postprocess_fn(
         inference_mode: Whether backward is disabled.
         zero_out_padded_callback_inputs: Whether Python callbacks receive zeroed
             invalid route rows.
+        helion_inference_reducer: Whether the Helion backend may select its inference reducer.
 
     Returns:
         Forward/backward hooks for exactly one supported execution variant.
@@ -800,9 +802,16 @@ def _resolve_experts_output_postprocess_fn(
     if isinstance(experts_output_postprocess, _ResolvedExpertsPostprocess):
         return experts_output_postprocess
     _validate_experts_output_postprocess_type(experts_output_postprocess)
+    if inference_mode:
+        topk_expert_ids_TK = _read_only_kernel_input(topk_expert_ids_TK)
     num_tokens, topk = topk_scores_TK.shape
     if experts_output_postprocess is None:
-        return _resolve_reduction_only(num_tokens, topk, topk_expert_ids_TK)
+        return _resolve_reduction_only(
+            num_tokens,
+            topk,
+            topk_expert_ids_TK,
+            helion_inference=helion_inference_reducer and inference_mode,
+        )
     if callable(experts_output_postprocess):
         return _resolve_callback(
             experts_output_postprocess,
@@ -825,6 +834,8 @@ def _resolve_reduction_only(
     num_tokens: int,
     topk: int,
     expert_ids_TK: torch.Tensor,
+    *,
+    helion_inference: bool = False,
 ) -> _ResolvedExpertsPostprocess:
     """Resolve the plain top-k scale-and-sum stage.
 
@@ -832,6 +843,7 @@ def _resolve_reduction_only(
         num_tokens: Local token count ``T``.
         topk: Routes per token ``K``.
         expert_ids_TK: Routed expert IDs defining active routes.
+        helion_inference: Whether to try the packed reducer for a bounded inference return.
 
     Returns:
         Forward and backward hooks for reduction without postprocessing.
@@ -864,6 +876,19 @@ def _resolve_reduction_only(
             Output, optional saved route output, no auxiliary context, and the
             reduction-input dtype.
         """
+        if helion_inference and not save:
+            from ._helion.weighted_return import (
+                supports_weighted_return_pair,
+                weighted_return_pair,
+            )
+
+            if supports_weighted_return_pair(h3_MD, scores_TK, output_dtype):
+                return (
+                    weighted_return_pair(h3_MD, scores_TK, expert_ids_TK),
+                    None,
+                    None,
+                    h3_MD.dtype,
+                )
         h3_TKD = h3_MD.view(num_tokens, topk, -1)
         if save and save_buffer is not None:
             output_TD, _ = _scale_and_sum(

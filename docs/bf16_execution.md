@@ -119,6 +119,56 @@ activation contents. Non-strict `make_fx` retains the opaque operations, and
 CUDA graphs replay the same preallocated addresses. Full `torch.compile` and
 strict export are not part of this release contract.
 
+### Helion expert kernels
+
+With `Config(backend="helion")`, the BF16 expert projections use the
+packaged Helion kernels. Both backends use the public peer barriers,
+postprocessing and top-k reduction. The [memory planner](memory_planner.md)
+describes private CUDA temporaries and the context-owned arena.
+
+On two real ranks, Helion can reserve a second routing table for BF16.
+Each rank must have at most eight local experts and at most 256 slots
+(`max_num_local_input_tokens * top_k`). The packed router must also fit
+all local expert counts into a 63-bit word. Training sizes these counts
+for the total slot limit across both ranks. Inference first rounds that
+limit up to a power of two.
+
+During input publication each rank writes its token count and expert IDs
+both locally and into its peer's second table. After the dispatch barrier,
+the router can check both headers and the receive capacity locally. The
+context capacity determines the layout even if the input size varies.
+
+BF16 inference with this layout and `top_k >= 2` also sends input rows to
+the second region of the peer's dispatch buffer. Training keeps that space
+for input gradients. For short top-k lists the router places the input
+directly in expert order, sharing a token load across its local experts.
+Larger bounded routes can copy remote rows into reserved scratch while
+building the peer pointer tables.
+The short W13 projection owns its result, so its gather buffer can hold the
+gate output for W2 when the dimensions fit. For a 256-wide input and gate
+on a compact two-rank route with signed 32-bit row indices, the router
+also records the destination of each live expert row. On this layout W13
+applies the gate before writing its output, and W2 writes directly to
+the peer slots. Long two-rank calls can gather
+the input and apply the gate inside W13, then write W2 directly into the
+peer slots selected by routing.
+
+In training, a bounded peer scan can
+produce the forward and backward pointer tables together. Forward publishes
+the gathered input and ungated W13 rows at the offsets selected by the planner.
+Backward reads the saved slot or conditionally rebuilds those rows under
+the device planner's predicate, then recomputes the gated rows for W2 WGRAD.
+For longer two-rank calls, the W2 projection and the W13 input-gradient
+projection can write directly to the peer slots selected by routing. Backward
+reconstructs their ownership from the saved pointers and counts. A tall
+forward can gather and activate W13 in one launch, and its W2 input gradient
+can similarly gather the incoming output gradient. During CUDA graph capture,
+a device conditional can skip the replay launches for a retained slot when
+both weight gradients consume private rows. The gradient gate then renews H2.
+The Helion ragged-K weight-gradient kernel overwrites complete BF16
+256-by-256 output tiles. The native grouped WGRAD handles FP32 destinations,
+accumulation, and other output layouts.
+
 ### Forward-only evaluation with a training context
 
 The public boundary derives backward retention for each call. Under

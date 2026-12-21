@@ -12,6 +12,7 @@ import dataclasses
 import logging
 import math
 from collections.abc import Sequence
+from functools import partial
 from typing import Any
 
 import torch
@@ -29,6 +30,9 @@ _SIGNAL_PAD_SIZE_BYTES = (
     * _SIGNAL_WORD_SIZE_BYTES
 )
 _MULTIMEM_BARRIER_NUM_CHANNELS = 32
+
+# A peer window must retain the alignment of a CUDA device allocation.
+_PAYLOAD_ALIGNMENT_BYTES = 256
 
 # Keep expert IDs cache-line aligned after the fixed collective-shape header.
 _ROUTING_HEADER_SIZE_BYTES = 128
@@ -225,40 +229,6 @@ class _FakeSymmetricMemory:
         self._validate_rank(src_rank)
 
 
-def _allocate_symmetric_payload(
-    num_bytes: int,
-    group: dist.ProcessGroup,
-    device: torch.device,
-    *,
-    emulate_peer_buffers: bool,
-) -> tuple[torch.Tensor, Any]:
-    """Allocate and rendezvous a symmetric-memory payload.
-
-    Args:
-        num_bytes: Symmetric payload size in bytes.
-        group: Expert-parallel process group.
-        device: CUDA allocation device.
-        emulate_peer_buffers: Whether to alias every virtual peer to one local
-            allocation instead of rendezvousing native symmetric memory.
-
-    Returns:
-        The local uint8 allocation and its native or fake symmetric-memory
-        handle. The caller keeps both for as long as it uses the payload.
-    """
-    allocation = symm_mem.empty(
-        num_bytes,
-        dtype=torch.uint8,
-        device=device,
-    )
-    if emulate_peer_buffers:
-        return allocation, _FakeSymmetricMemory(
-            allocation,
-            rank=dist.get_rank(group),
-            world_size=dist.get_world_size(group),
-        )
-    return allocation, symm_mem.rendezvous(allocation, group=group)
-
-
 @dataclasses.dataclass(frozen=True)
 class _MultimemBarrierWorkspace:
     """Immutable state for the self-resetting NVLS barrier.
@@ -302,6 +272,21 @@ def _store_min_vote(group: dist.ProcessGroup, key: str, vote: int) -> int:
         if peer != rank:
             votes.append(int(store.get(f"{key}/r{peer}")))
     return min(votes)
+
+
+def _agree_peer_routes(group: dist.ProcessGroup, supported: bool) -> bool:
+    """Check both publishers before sizing the symmetric routing allocation.
+
+    Args:
+        group: The two real ranks creating this context in collective order.
+        supported: Whether this rank's quantizer can publish to its peer.
+
+    Returns:
+        True only when both publishers support the extra outputs.
+    """
+    store = c10d._get_process_group_store(group)
+    sequence = store.add(f"dist_moe_routes/sequence/{dist.get_rank(group)}", 1)
+    return bool(_store_min_vote(group, f"dist_moe_routes/{sequence}", int(supported)))
 
 
 def initialize_multimem_barrier_workspace(
@@ -415,7 +400,8 @@ class SymmetricMemoryBuffer:
     overlapping Dist-MoE invocations.
     """
 
-    # Kernel launchers access this field directly using the handle's native name.
+    # Use hdl for rank metadata and signals. Only view(), local() and
+    # buffer_ptrs_tensor address the logical payload after any prefix.
     hdl: Any
     # Declared after ``hdl``: fields are released in declaration order, so the
     # peer mappings go before the payload can return to its allocator.
@@ -425,6 +411,7 @@ class SymmetricMemoryBuffer:
     shape: tuple[int, ...]
     dtype: torch.dtype
     group: dist.ProcessGroup
+    _handle_offset_bytes: int
 
     @classmethod
     def create(
@@ -434,6 +421,7 @@ class SymmetricMemoryBuffer:
         group: dist.ProcessGroup,
         device: torch.device,
         emulate_peer_buffers: bool | None = None,
+        separate_payload: bool = False,
     ) -> SymmetricMemoryBuffer:
         """Create a symmetric-memory buffer.
 
@@ -444,24 +432,42 @@ class SymmetricMemoryBuffer:
             device: CUDA allocation device.
             emulate_peer_buffers: Whether virtual peer views should alias one
                 local allocation. ``None`` detects PyTorch's built-in FakePG.
+            separate_payload: Give views a distinct base from the allocation.
 
         Returns:
             Allocated and rendezvoused symmetric-memory buffer.
         """
         if emulate_peer_buffers is None:
             emulate_peer_buffers = is_fake_process_group(group)
+        # Helion selects a persistent grid for tensors at the registered
+        # base. Projections use explicit peer barriers and need a flat grid.
+        prefix = _PAYLOAD_ALIGNMENT_BYTES if separate_payload else 0
         num_bytes = math.prod(shape) * dtype.itemsize
-        allocation, handle = _allocate_symmetric_payload(
-            num_bytes,
-            group,
-            device,
-            emulate_peer_buffers=emulate_peer_buffers,
+        allocation = symm_mem.empty(
+            prefix + num_bytes, dtype=torch.uint8, device=device
         )
+        if emulate_peer_buffers:
+            # Build the virtual handle on the payload itself. Construct the
+            # storage window once so make_fx only traces ordinary views.
+            payload = allocation
+            if prefix:
+                storage = allocation.untyped_storage()[prefix:]
+                payload = allocation.new_empty(0).set_(storage, 0, (num_bytes,))
+            handle = _FakeSymmetricMemory(
+                payload,
+                rank=dist.get_rank(group),
+                world_size=dist.get_world_size(group),
+            )
+            offset = 0
+        else:
+            handle = symm_mem.rendezvous(allocation, group=group)
+            offset = prefix
         return cls(
             allocation=allocation,
+            _handle_offset_bytes=offset,
             hdl=handle,
             buffer_ptrs_tensor=torch.tensor(
-                handle.buffer_ptrs,
+                [ptr + offset for ptr in handle.buffer_ptrs],
                 dtype=torch.int64,
                 device=device,
             ),
@@ -475,16 +481,50 @@ class SymmetricMemoryBuffer:
             group=group,
         )
 
-    def local(self) -> torch.Tensor:
-        """Return the local rank's typed payload view.
+    def view(
+        self,
+        rank: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        storage_offset: int = 0,
+    ) -> torch.Tensor:
+        """Return a typed peer view into the logical payload.
+
+        Args:
+            rank: Peer rank in this group.
+            shape: Requested tensor shape.
+            dtype: Element type of the view.
+            storage_offset: Offset from the payload in elements of ``dtype``.
 
         Returns:
-            Tensor view with this buffer's logical shape and dtype.
+            Tensor aliasing the requested peer window.
         """
         return self.hdl.get_buffer(
+            rank,
+            shape,
+            dtype,
+            storage_offset=storage_offset + self._handle_offset_bytes // dtype.itemsize,
+        )
+
+    def local(
+        self,
+        shape: tuple[int, ...] | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Return a local view of the payload.
+
+        Args:
+            shape: Override the logical shape.
+            dtype: Override the logical element type.
+
+        Returns:
+            Rank-local tensor backed by this buffer.
+        """
+        return self.view(
             self.hdl.rank,
-            self.shape,
-            self.dtype,
+            self.shape if shape is None else shape,
+            self.dtype if dtype is None else dtype,
         )
 
 
@@ -527,17 +567,38 @@ class _CommunicationBuffers:
     Args:
         routing: Symmetric int16 storage containing a fixed routing header
             followed by ``[max_num_local_input_tokens, top_k]`` expert-ID
-            capacity.
+            capacity. A two-rank context can reserve a second aligned
+            header and ID table for the other publisher.
         dispatch: Symmetric BF16 source-activation and DGRAD storage with
             capacity ``[max_num_local_input_tokens, top_k, hidden_dim]``.
         combine: Symmetric BF16 route-output and route-gradient storage with
             the same ``[max_num_local_input_tokens, top_k, hidden_dim]``
             capacity.
+        routing_ptrs: Rank-ordered addresses for reading published routing tables.
+        _peer_routes: Optional peer token-count and expert-ID destinations.
+        dispatch_ptrs: Source addresses indexed by rank for BF16 inference.
+        peer_input_TD: Optional peer window for the BF16 input rows.
     """
 
     routing: SymmetricMemoryBuffer
     dispatch: SymmetricMemoryBuffer
     combine: SymmetricMemoryBuffer
+    routing_ptrs: torch.Tensor
+    dispatch_ptrs: torch.Tensor
+    peer_input_TD: torch.Tensor | None
+    _peer_routes: tuple[torch.Tensor, torch.Tensor] | None
+
+    def peer_routes(
+        self, ids_TK: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return the optional peer header and this call's ID prefix."""
+        if self._peer_routes is None:
+            return None
+        count_1, table_TK = self._peer_routes
+        peer_ids_TK = table_TK[: ids_TK.size(0)]
+        if peer_ids_TK.shape != ids_TK.shape:
+            raise ValueError("Expert IDs exceed peer routing capacity")
+        return count_1, peer_ids_TK
 
     def __init__(self) -> None:
         """Reject construction outside the collective buffer factory.
@@ -555,6 +616,8 @@ class _CommunicationBuffers:
         routing: SymmetricMemoryBuffer,
         dispatch: SymmetricMemoryBuffer,
         combine: SymmetricMemoryBuffer,
+        peer_offset: int = 0,
+        copy_bf16: bool = False,
     ) -> _CommunicationBuffers:
         """Construct a validated collection from factory-created buffers.
 
@@ -562,6 +625,8 @@ class _CommunicationBuffers:
             routing: Initialized routing-ID symmetric buffer.
             dispatch: Initialized dispatch symmetric buffer.
             combine: Initialized combine symmetric buffer.
+            peer_offset: Offset in int16 elements of a second routing table, or zero.
+            copy_bf16: Whether the dispatch buffer holds a peer input copy.
 
         Returns:
             A buffer owner whose three allocations share one EP group.
@@ -570,6 +635,51 @@ class _CommunicationBuffers:
         object.__setattr__(buffers, "routing", routing)
         object.__setattr__(buffers, "dispatch", dispatch)
         object.__setattr__(buffers, "combine", combine)
+        pointers = routing.buffer_ptrs_tensor
+        dispatch_ptrs = dispatch.buffer_ptrs_tensor
+        peer_routes = None
+        peer_input_TD = None
+        if peer_offset:
+            # Each rank publishes to its own first table and the other rank's
+            # second table. After the dispatch barrier both reads are local.
+            rank = routing.hdl.rank
+            peer = 1 - rank
+
+            def local_pointers(
+                buffer: SymmetricMemoryBuffer, offset: int
+            ) -> torch.Tensor:
+                """Index the two local regions by source rank after publication."""
+                base = buffer.local().data_ptr()
+                local = [base, base]
+                local[peer] += offset * buffer.dtype.itemsize
+                return torch.tensor(
+                    local, dtype=torch.int64, device=buffer.allocation.device
+                )
+
+            pointers = local_pointers(routing, peer_offset)
+            tokens, topk, hidden = dispatch.shape
+            if copy_bf16 and topk >= 2:
+                # BF16 dispatch reserves topk rows per token. Inference uses
+                # only the first tokens*hidden elements and has no DGRAD.
+                offset = tokens * hidden
+                peer_input_TD = dispatch.view(
+                    peer, (tokens, hidden), torch.bfloat16, storage_offset=offset
+                )
+                dispatch_ptrs = local_pointers(dispatch, offset)
+            count_1 = routing.view(
+                peer, (1,), torch.int32, storage_offset=peer_offset // 2
+            )
+            ids_TK = routing.view(
+                peer,
+                dispatch.shape[:2],
+                torch.int16,
+                storage_offset=peer_offset + _ROUTING_HEADER_INT16_ELEMENTS,
+            )
+            peer_routes = count_1, ids_TK
+        object.__setattr__(buffers, "dispatch_ptrs", dispatch_ptrs)
+        object.__setattr__(buffers, "peer_input_TD", peer_input_TD)
+        object.__setattr__(buffers, "routing_ptrs", pointers)
+        object.__setattr__(buffers, "_peer_routes", peer_routes)
         return buffers
 
     @classmethod
@@ -582,6 +692,9 @@ class _CommunicationBuffers:
         group: dist.ProcessGroup,
         device: torch.device,
         emulate_peer_buffers: bool | None = None,
+        separate_payload: bool = False,
+        copy_peer_routes: bool = False,
+        copy_bf16: bool = False,
     ) -> _CommunicationBuffers:
         """Create all communication buffers required by distributed MoE.
 
@@ -596,38 +709,39 @@ class _CommunicationBuffers:
                 buffers. This validates shapes and memory without simulating
                 distributed communication or numerics. ``None`` detects
                 PyTorch's built-in FakePG.
+            separate_payload: Give views a distinct base from the allocation.
+            copy_peer_routes: Publish each short route table on both ranks.
+            copy_bf16: Also publish the BF16 inference input to both ranks.
 
         Returns:
             Routing, dispatch, and combine symmetric-memory buffers.
         """
         if emulate_peer_buffers is None:
             emulate_peer_buffers = is_fake_process_group(group)
-        routing = SymmetricMemoryBuffer.create(
-            (_ROUTING_HEADER_INT16_ELEMENTS + max_num_local_input_tokens * top_k,),
-            torch.int16,
-            group,
-            device,
+        create = partial(
+            SymmetricMemoryBuffer.create,
+            group=group,
+            device=device,
             emulate_peer_buffers=emulate_peer_buffers,
+            separate_payload=separate_payload,
         )
-        # Every invocation publishes its actual T before the EP barrier. Zero
-        # is an invalid-call sentinel if a future path omits publication.
+        size = _ROUTING_HEADER_INT16_ELEMENTS + max_num_local_input_tokens * top_k
+        peer_offset = 0
+        if copy_peer_routes and not emulate_peer_buffers and group.size() == 2:
+            # Give the second header the same alignment as the first.
+            alignment = _ROUTING_HEADER_INT16_ELEMENTS
+            peer_offset = (size + alignment - 1) // alignment * alignment
+        routing = create((size + peer_offset,), torch.int16)
+        # The owner initializes its header. Each peer copy is written by
+        # its sender before the first dispatch barrier.
         _routing_token_count_view(routing, routing.hdl.rank).zero_()
+        shape = (max_num_local_input_tokens, top_k, hidden_dim)
         return cls._from_buffers(
             routing=routing,
-            dispatch=SymmetricMemoryBuffer.create(
-                (max_num_local_input_tokens, top_k, hidden_dim),
-                torch.bfloat16,
-                group,
-                device,
-                emulate_peer_buffers=emulate_peer_buffers,
-            ),
-            combine=SymmetricMemoryBuffer.create(
-                (max_num_local_input_tokens, top_k, hidden_dim),
-                torch.bfloat16,
-                group,
-                device,
-                emulate_peer_buffers=emulate_peer_buffers,
-            ),
+            dispatch=create(shape, torch.bfloat16),
+            combine=create(shape, torch.bfloat16),
+            peer_offset=peer_offset,
+            copy_bf16=copy_bf16,
         )
 
 
@@ -644,7 +758,7 @@ def _routing_token_count_view(
     Returns:
         Stable device int32 tensor with shape ``[1]``.
     """
-    return routing.hdl.get_buffer(rank, (1,), torch.int32)
+    return routing.view(rank, (1,), torch.int32)
 
 
 def _routing_ids_view(
@@ -662,7 +776,7 @@ def _routing_ids_view(
     Returns:
         Stable device int16 tensor backed by the routing allocation.
     """
-    return routing.hdl.get_buffer(
+    return routing.view(
         rank,
         shape,
         torch.int16,
