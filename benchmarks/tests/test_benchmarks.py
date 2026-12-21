@@ -13,7 +13,13 @@ from collections import Counter
 from pathlib import Path
 from unittest import mock
 
-from benchmarks.config import campaign_jobs, Case, PACKING_PROFILES, Shape
+from benchmarks.config import (
+    campaign_jobs,
+    Case,
+    d4096_ladder_jobs,
+    PACKING_PROFILES,
+    Shape,
+)
 from benchmarks.metrics import (
     effective_hbm_bandwidth,
     summarize_windows,
@@ -649,6 +655,26 @@ class BenchmarkTest(unittest.TestCase):
                 "validation_only"
             ]
             self.assertEqual(len(fit), 10)
+
+    def test_d4096_jobs(self) -> None:
+        """Every d4096 job keeps four experts per GPU and fast math."""
+        jobs = d4096_ladder_jobs()
+        self.assertEqual(
+            {name: len(cases) for name, cases in jobs.items()},
+            {
+                "isolated-d4096-training-ep4": 1,
+                "isolated-d4096-training-ep16": 3,
+                "isolated-d4096-training-ep32": 3,
+                "isolated-d4096-training-ep64": 3,
+                "isolated-d4096t4k-training-ep4": 1,
+            },
+        )
+        for name, cases in jobs.items():
+            with self.subTest(job=name):
+                self.assertEqual(len({c.identifier for c in cases}), len(cases))
+                for case in cases:
+                    self.assertEqual(case.shape.experts, 4 * case.ep)
+                    self.assertTrue(case.fast_math)
 
 
 if __name__ == "__main__":
