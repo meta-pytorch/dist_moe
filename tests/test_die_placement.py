@@ -4,15 +4,21 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Die placement (``Config.die_placement``): configuration, layout and split rule.
+"""Die placement: configuration, layout and split rule, and die-split weights.
 
-These are CPU tests. Execution on a GPU with two dies is covered by the
-isolated benchmark's ``locality="all"`` cases, whose numerics are checked
-against the dense reference like every other case, and, with host-backed
-scratch, by ``test_dist_moe_vmm.DiePlacementHostScratchTest``.
+The configuration, layout and split-rule tests run on CPU. Execution with
+``Config.die_placement`` on a GPU with two dies is covered by the isolated
+benchmark's die placement cases, whose numerics are checked against the dense
+reference like every other case, and, with host-backed scratch, by
+``test_dist_moe_vmm.DiePlacementHostScratchTest``. ``DieSplitWeightGpuTest``
+needs a GPU with two dies and checks
+``prepare_block_scaled_weight(..., die_split=True)`` directly.
 """
 
+import gc
 import unittest
+
+import torch
 
 import dist_moe
 import dist_moe.api as api_impl
@@ -23,7 +29,15 @@ from dist_moe._activation_buffer_planner_kernel import (
     DIE_SCRATCH_TOP,
     DIE_SLOTS,
 )
-from dist_moe._die_placement import DiePair, plan_die_layout
+from dist_moe._die_placement import (
+    DiePair,
+    die_split_layout,
+    empty_die_split,
+    locality_domain_count,
+    MIN_DIE_SPLIT_BYTES,
+    plan_die_layout,
+)
+from dist_moe._vmm import get_active_regions, Location
 from dist_moe.kernels.locality import middle_split_group
 
 _GRANULE = 2 << 20
@@ -199,3 +213,174 @@ class MiddleSplitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DieSplitLayoutTest(unittest.TestCase):
+    def test_each_tensor_meets_the_die_boundary_at_its_middle_group(self) -> None:
+        """Each tensor's leading groups end exactly where its die-1 section begins.
+
+        Exact equality on the section list: sections alternate die 0 / die 1,
+        are whole granules, tile the allocation, and every tensor lies inside
+        its own pair with groups ``[0, G // 2)`` below the boundary. Odd group
+        counts put the smaller half on die 0.
+        """
+        for groups in (4, 5):
+            sizes = [groups * 3 * _GRANULE, groups * 4096, groups * 512 * 1024]
+            with self.subTest(groups=groups):
+                sections, offsets, total = die_split_layout(sizes, groups, _GRANULE)
+                self.assertEqual([kind for _, kind in sections], ["die0", "die1"] * 3)
+                self.assertTrue(all(size % _GRANULE == 0 for size, _ in sections))
+                self.assertEqual(sum(size for size, _ in sections), total)
+                start = 0
+                for i, nbytes in enumerate(sizes):
+                    die0, die1 = sections[2 * i][0], sections[2 * i + 1][0]
+                    boundary = start + die0
+                    first = (groups // 2) * (nbytes // groups)
+                    self.assertEqual(offsets[i] + first, boundary)
+                    self.assertGreaterEqual(offsets[i], start)
+                    self.assertLessEqual(offsets[i] + nbytes, boundary + die1)
+                    start = boundary + die1
+
+    def test_rejects_unsplittable_tensors(self) -> None:
+        """One group, or a size that is not whole groups, cannot be split."""
+        with self.assertRaisesRegex(ValueError, "two groups"):
+            die_split_layout([4096], 1, _GRANULE)
+        with self.assertRaisesRegex(ValueError, "do not split"):
+            die_split_layout([4097], 4, _GRANULE)
+
+    def test_small_or_single_group_weights_stay_in_ordinary_memory(self) -> None:
+        """Too little data, or one expert, returns None before touching the GPU."""
+        device = torch.device("cuda", 0)
+        small = [((4, 1024, 1024), torch.float8_e4m3fn)]
+        self.assertLess(4 << 20, MIN_DIE_SPLIT_BYTES)
+        self.assertIsNone(empty_die_split(small, 4, device))
+        self.assertIsNone(empty_die_split(small, 1, device))
+
+
+class DieSplitArgumentTest(unittest.TestCase):
+    def test_rejects_modes_other_than_mxfp8_training(self) -> None:
+        """die_split is MXFP8 training only; other modes raise before any work.
+
+        The check precedes device validation, so CPU tensors exercise it.
+        """
+        weight = torch.zeros(4, 256, 256, dtype=torch.bfloat16)
+        mxfp8 = dist_moe.BlockScaledConfig()
+        nvfp4 = dist_moe.BlockScaledConfig(format=dist_moe.BlockScaledFormat.NVFP4)
+        with self.assertRaisesRegex(ValueError, "die_split supports"):
+            dist_moe.prepare_block_scaled_weight(
+                weight, mxfp8, inference=True, die_split=True
+            )
+        with self.assertRaisesRegex(ValueError, "die_split supports"):
+            dist_moe.prepare_block_scaled_weight(
+                weight, nvfp4, inference=True, die_split=True
+            )
+
+
+def _two_dies() -> bool:
+    return torch.cuda.is_available() and locality_domain_count(0) == 2
+
+
+def _location(address: int) -> Location:
+    """Physical location of the VMM section holding ``address`` on GPU 0."""
+    for region in get_active_regions(0).values():
+        offset = address - region.va_base
+        if 0 <= offset < region.total_size:
+            for start, size, location in zip(
+                region.section_offsets,
+                region.section_sizes,
+                region.section_locations,
+            ):
+                if start <= offset < start + size:
+                    return location
+    raise AssertionError(f"address {address:#x} is not in a VMM region")
+
+
+@unittest.skipUnless(_two_dies(), "GPU with two dies required")
+class DieSplitWeightGpuTest(unittest.TestCase):
+    """``prepare_block_scaled_weight(..., die_split=True)`` on GPU 0."""
+
+    def setUp(self) -> None:
+        torch.cuda.set_device(0)
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        # 4 experts x 2048 x 2048: 16 MiB of qdata, enough to be split.
+        self.weight = torch.randn(
+            4, 2048, 2048, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        self.config = dist_moe.BlockScaledConfig()
+
+    def _operands(self, prepared) -> tuple[torch.Tensor, ...]:
+        return prepared.fprop_data, prepared.fprop_scale, prepared.dgrad_scale
+
+    def test_matches_ordinary_preparation_bit_for_bit(self) -> None:
+        """Direct writes into die-split memory give the same operands.
+
+        Exact equality of the raw bytes of qdata and both scale layouts
+        against ordinary preparation, and qdata stays shared by FPROP and
+        DGRAD.
+        """
+        plain = dist_moe.prepare_block_scaled_weight(self.weight, self.config)
+        split = dist_moe.prepare_block_scaled_weight(
+            self.weight, self.config, die_split=True
+        )
+        self.assertIsNotNone(split._die_pool)
+        self.assertIs(split.fprop_data, split.dgrad_data)
+        for a, b in zip(self._operands(plain), self._operands(split)):
+            self.assertEqual(a.shape, b.shape)
+            self.assertTrue(torch.equal(a.view(torch.uint8), b.view(torch.uint8)))
+
+    def test_leading_experts_sit_on_die_0(self) -> None:
+        """Each operand's experts [0, E/2) are die-0 pages and the rest die-1.
+
+        Checks the first and last byte of each half against the sections the
+        VMM allocator mapped.
+        """
+        split = dist_moe.prepare_block_scaled_weight(
+            self.weight, self.config, die_split=True
+        )
+        groups = self.weight.shape[0]
+        for tensor in self._operands(split):
+            nbytes = tensor.numel() * tensor.element_size()
+            start = tensor.data_ptr()
+            boundary = start + (groups // 2) * (nbytes // groups)
+            self.assertEqual(_location(start), Location.DIE0)
+            self.assertEqual(_location(boundary - 1), Location.DIE0)
+            self.assertEqual(_location(boundary), Location.DIE1)
+            self.assertEqual(_location(start + nbytes - 1), Location.DIE1)
+
+    def test_refill_keeps_die_split_storage(self) -> None:
+        """Refill with ``out`` reuses the die-split tensors and their pool.
+
+        Exact equality of the refilled bytes against ordinary preparation of
+        the new values; ``die_split`` is ignored when ``out`` is given.
+        """
+        split = dist_moe.prepare_block_scaled_weight(
+            self.weight, self.config, die_split=True
+        )
+        updated = self.weight * 2
+        refilled = dist_moe.prepare_block_scaled_weight(
+            updated, self.config, out=split, die_split=True
+        )
+        expected = dist_moe.prepare_block_scaled_weight(updated, self.config)
+        for a, b in zip(self._operands(split), self._operands(refilled)):
+            self.assertIs(a, b)
+        self.assertIs(refilled._die_pool, split._die_pool)
+        for a, b in zip(self._operands(expected), self._operands(refilled)):
+            self.assertTrue(torch.equal(a.view(torch.uint8), b.view(torch.uint8)))
+
+    def test_memory_returns_when_the_prepared_weight_is_dropped(self) -> None:
+        """Dropping the prepared weight unmaps its die-split region.
+
+        After the last reference goes and the cache is emptied, the region
+        that held the operands is no longer mapped.
+        """
+        split = dist_moe.prepare_block_scaled_weight(
+            self.weight, self.config, die_split=True
+        )
+        address = split.fprop_data.data_ptr()
+        self.assertEqual(_location(address), Location.DIE0)
+        del split
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        with self.assertRaisesRegex(AssertionError, "not in a VMM region"):
+            _location(address)
