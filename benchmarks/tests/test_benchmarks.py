@@ -16,6 +16,7 @@ from unittest import mock
 from benchmarks.config import (
     campaign_jobs,
     Case,
+    compilation_key,
     d4096_ladder_jobs,
     PACKING_PROFILES,
     Shape,
@@ -656,17 +657,33 @@ class BenchmarkTest(unittest.TestCase):
             ]
             self.assertEqual(len(fit), 10)
 
+    def test_locality_case_field(self) -> None:
+        """Die placement off keeps published IDs; the other settings are validated."""
+        case = Case(self.shape, "training", "mxfp8", "staged", 8, "single_layer", 1.0)
+        self.assertNotIn("locality", case.to_dict())
+        self.assertNotIn("ld_", case.identifier)
+        for locality in ("activations", "all"):
+            with self.subTest(locality=locality):
+                placed = dataclasses.replace(case, locality=locality)
+                self.assertEqual(Case.from_dict(placed.to_dict()), placed)
+                self.assertIn(f"-ld_{locality}-", placed.identifier)
+                self.assertNotEqual(compilation_key(placed), compilation_key(case))
+        with self.assertRaisesRegex(ValueError, "unknown locality"):
+            dataclasses.replace(case, locality="kernels")
+        with self.assertRaisesRegex(ValueError, "die placement applies"):
+            dataclasses.replace(case, mode="inference", locality="all")
+
     def test_d4096_jobs(self) -> None:
         """Every d4096 job keeps four experts per GPU and fast math."""
         jobs = d4096_ladder_jobs()
         self.assertEqual(
             {name: len(cases) for name, cases in jobs.items()},
             {
-                "isolated-d4096-training-ep4": 1,
-                "isolated-d4096-training-ep16": 3,
-                "isolated-d4096-training-ep32": 3,
-                "isolated-d4096-training-ep64": 3,
-                "isolated-d4096t4k-training-ep4": 1,
+                "isolated-d4096-training-ep4": 3,
+                "isolated-d4096-training-ep16": 9,
+                "isolated-d4096-training-ep32": 9,
+                "isolated-d4096-training-ep64": 9,
+                "isolated-d4096t4k-training-ep4": 3,
             },
         )
         for name, cases in jobs.items():

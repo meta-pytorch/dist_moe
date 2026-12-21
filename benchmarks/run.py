@@ -151,6 +151,17 @@ def render_d4096_ladder(output: Path) -> dict:
     return manifest
 
 
+def _check_locality(cases: list[Case]) -> None:
+    """Fail closed when a batch asks for die placement on a GPU without two dies."""
+    if cases[0].locality == "off":
+        return
+    import torch
+    from dist_moe._die_placement import locality_domain_count
+
+    if locality_domain_count(torch.cuda.current_device()) != 2:
+        raise RuntimeError("die placement needs a GPU with two locality domains")
+
+
 def _runtime_identity(case: Case | None = None) -> dict:
     """Record the actual imported provider versions and paths before allocation."""
     import dist_moe
@@ -265,6 +276,17 @@ def run_case(  # noqa: C901
             write_json(rank_dir / "memory_plan.json", dataclasses.asdict(workload.plan))
         else:
             write_json(rank_dir / "memory_plan.json", workload.mok_settings)
+        if case.locality != "off":
+            layout = workload.context.activation_buffer.die_layout
+            write_json(
+                rank_dir / "locality.json",
+                {
+                    "die_placement": layout is not None,
+                    "die_section_bytes": layout.die_bytes() if layout else 0,
+                    "buffer_bytes": layout.total_bytes if layout else None,
+                    "die_split_weights": workload.die_split_weights,
+                },
+            )
 
         numerical = verify(
             workload,
@@ -402,6 +424,15 @@ def run_case(  # noqa: C901
                 },
             )
             raise
+    if case.locality != "off":
+        # Return the die-placed memory (activation buffer, die-split weights)
+        # to the driver so the next case in this process starts the same.
+        import gc
+
+        workload = iteration = None
+        gc.collect()
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
     write_json(
         rank_dir / "cleanup.json",
         {
@@ -488,6 +519,7 @@ def main() -> None:
         "nccl", timeout=datetime.timedelta(minutes=10), device_id=device
     )
     try:
+        _check_locality(cases)
         for case in cases:
             run_case(
                 case,

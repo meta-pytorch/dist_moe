@@ -93,6 +93,7 @@ def make_config(case: Case) -> dist_moe.Config:
         num_activation_slots=1 if training else 0,
         block_scaled=policy,
         inference=not training,
+        die_placement=c.locality != "off",
     )
 
 
@@ -271,13 +272,24 @@ class Workload:
                         self.policy,
                         inference=not self.autograd,
                         fuse_swiglu=not self.training and c.pipeline == "mega",
+                        die_split=c.locality == "all",
                     ),
                     dist_moe.prepare_block_scaled_weight(
-                        w2, self.policy, inference=not self.training
+                        w2,
+                        self.policy,
+                        inference=not self.training,
+                        die_split=c.locality == "all",
                     ),
                 )
                 for w13, w2 in self.weights
             ]
+        # Prepared weights whose operands are in die-split memory ("all" asks
+        # for every one; a GPU with one die or a small weight gets none).
+        self.die_split_weights = sum(
+            getattr(p, "_die_pool", None) is not None
+            for pair in (self.prepared if self.policy else ())
+            for p in pair
+        )
 
     def _initialize_mok(self) -> None:
         """Retain the native fused shared expert and published launch settings."""

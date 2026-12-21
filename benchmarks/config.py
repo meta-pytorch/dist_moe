@@ -73,6 +73,10 @@ class Case:
             serialization for Dist-MoE comparisons.
         fast_math: Enable the MXFP8 approximate sigmoid policy.
         execution_mode: Optional eager or CUDA-graph override for matched runs.
+        locality: Dist-MoE's experimental die placement on two-die GPUs:
+            ``off``; ``activations`` for ``Config.die_placement`` (die-aware
+            kernels, activation buffer and scratch); ``all`` for that plus
+            die-split expert weights (``die_split=True``).
     """
 
     shape: Shape
@@ -90,6 +94,7 @@ class Case:
     shared_expert_schedule: str = "concurrent"
     fast_math: bool = False
     execution_mode: str | None = None
+    locality: str = "off"
 
     def __post_init__(self) -> None:  # noqa: C901
         """Check mode, precision, topology, and per-token routing feasibility."""
@@ -161,6 +166,15 @@ class Case:
             raise ValueError("fast_math must be a bool")
         if self.fast_math and (self.precision != "mxfp8" or self.backend != "dist_moe"):
             raise ValueError("fast_math requires MXFP8 Dist-MoE")
+        if self.locality not in ("off", "activations", "all"):
+            raise ValueError(f"unknown locality: {self.locality}")
+        if self.locality != "off" and (
+            self.backend != "dist_moe"
+            or self.mode != "training"
+            or self.precision != "mxfp8"
+            or self.pipeline != "staged"
+        ):
+            raise ValueError("die placement applies to staged MXFP8 Dist-MoE training")
 
     @property
     def max_imbalance(self) -> float:
@@ -182,10 +196,11 @@ class Case:
         """Return a stable case ID including pipeline, profile, and routing seed."""
         digest = hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True).encode())
         route = self.profile or f"i{self.imbalance:g}"
+        policy = f"ld_{self.locality}-" if self.locality != "off" else ""
         return (
             f"{self.shape.name}-{self.mode}-{self.precision}-{self.pipeline}-"
             f"ep{self.ep}-{self.category}-{route}-F{self.shape.intermediate}-"
-            f"{digest.hexdigest()[:10]}"
+            f"{policy}{digest.hexdigest()[:10]}"
         )
 
     def to_dict(self) -> dict:
@@ -198,6 +213,9 @@ class Case:
             del values["fast_math"]
         if self.execution_mode is None:
             del values["execution_mode"]
+        # A new field at its default stays out, so published IDs don't change.
+        if self.locality == "off":
+            del values["locality"]
         return values
 
     @classmethod
@@ -339,6 +357,7 @@ def compilation_key(case: Case) -> tuple:
         case.layers,
         case.shared_expert_schedule,
         case.fast_math,
+        case.locality,
     )
 
 
@@ -392,7 +411,8 @@ def campaign_jobs(
 
 # A routed layer with 16,384 tokens per GPU, hidden and intermediate width 4096,
 # top-8 and 4 experts per GPU at every group size, so every GPU does the same
-# expert work at 4, 16, 32 and 64 GPUs. Staged MXFP8 training with fast math.
+# expert work at 4, 16, 32 and 64 GPUs. Staged MXFP8 training with fast math,
+# with die placement off, for activations only, or for activations and weights.
 D4096_LADDER = (
     (4, (1.0,)),
     (16, (1.0, 4.0, 8.0)),
@@ -422,7 +442,7 @@ def d4096_ladder_jobs() -> dict[str, list[Case]]:
 
 
 def _d4096_cases(ep: int, tokens: int, imbalances: tuple) -> list[Case]:
-    """One case at each imbalance."""
+    """Die placement off, for activations, and for all, at each imbalance."""
     return [
         Case(
             d4096_shape(ep, tokens),
@@ -433,6 +453,8 @@ def _d4096_cases(ep: int, tokens: int, imbalances: tuple) -> list[Case]:
             "single_layer",
             imbalance,
             fast_math=True,
+            locality=locality,
         )
+        for locality in ("off", "activations", "all")
         for imbalance in imbalances
     ]
