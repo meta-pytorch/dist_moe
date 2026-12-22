@@ -81,16 +81,22 @@ BACKWARD_FC13_WGRAD_OFFSET_BASE_TL_CONSTEXPR = tl.constexpr(
 
 # Die placement (Config.die_placement): int64 layout table written by
 # ``DieLayout.table()``. Each pair is (start, boundary, end): die 0's memory is
-# [start, boundary) and die 1's is [boundary, end).
+# [start, boundary) and die 1's is [boundary, end). DIE_SCRATCH_BASE is the
+# first scratch byte (the host section's start with host-backed scratch),
+# DIE_CAPACITY_ROWS the rows every pair holds, DIE_SCRATCH_TOP the buffer end.
 DIE_SCRATCH_BASE = 0
 DIE_H1_PAIR = 1
 DIE_GRAD_H2_PAIR = 4
 DIE_ROW_SCALE_PAIR = 7
 DIE_ROW_Q_PAIR = 10
+DIE_CAPACITY_ROWS = 13
+DIE_SCRATCH_TOP = 14
 # Per activation slot k, four entries from DIE_SLOTS + 4 * k: the end of the
 # slot's ordinary part, then its h1 pair (start = -1 when the slot has none).
-DIE_SLOTS = 13
+DIE_SLOTS = 15
 DIE_SCRATCH_BASE_TL_CONSTEXPR = tl.constexpr(DIE_SCRATCH_BASE)
+DIE_CAPACITY_ROWS_TL_CONSTEXPR = tl.constexpr(DIE_CAPACITY_ROWS)
+DIE_SCRATCH_TOP_TL_CONSTEXPR = tl.constexpr(DIE_SCRATCH_TOP)
 DIE_H1_PAIR_TL_CONSTEXPR = tl.constexpr(DIE_H1_PAIR)
 DIE_GRAD_H2_PAIR_TL_CONSTEXPR = tl.constexpr(DIE_GRAD_H2_PAIR)
 DIE_ROW_SCALE_PAIR_TL_CONSTEXPR = tl.constexpr(DIE_ROW_SCALE_PAIR)
@@ -119,6 +125,39 @@ def _tl_die_split_rows(expert_rows_ptr, num_local_experts: tl.constexpr):
         best = tl.where(better, distance, best)
         split_rows = tl.where(better, prefix, split_rows)
     return split_rows
+
+
+@triton.jit
+def _tl_die_fits(rows, layout_ptr):
+    """Whether this call's rows fit the die pairs.
+
+    Always true without host-backed scratch, where the receive capacity is the
+    pairs' capacity. With it, a larger call is planned as with placement off,
+    over the whole scratch from its top (``_tl_die_scratch_end``).
+    """
+    return rows <= tl.load(layout_ptr + DIE_CAPACITY_ROWS_TL_CONSTEXPR)
+
+
+@triton.jit
+def _tl_die_scratch_end(fits, ordinary_end, layout_ptr):
+    """Where scratch starts growing down: the ordinary part's end, or the buffer end."""
+    return tl.where(
+        fits, ordinary_end, tl.load(layout_ptr + DIE_SCRATCH_TOP_TL_CONSTEXPR)
+    )
+
+
+@triton.jit
+def _tl_die_slot_end(fits, layout_ptr, slot):
+    """End of a slot: its ordinary part, or (planned as placement off) the whole slot.
+
+    A slot's h1 pair directly follows its ordinary part, so without the pairs
+    the slot is one range up to the pair's end.
+    """
+    entry = layout_ptr + DIE_SLOTS_TL_CONSTEXPR + 4 * slot
+    ordinary_end = tl.load(entry)
+    pair_start = tl.load(entry + 1)
+    pair_end = tl.load(entry + 3)
+    return tl.where(fits | (pair_start < 0), ordinary_end, pair_end)
 
 
 @triton.jit
@@ -435,7 +474,10 @@ def _triton_get_blockscaled_forward_plan(
     (``_tl_die_split_rows``) below the pair's boundary on die 0, the rest above
     it on die 1. The column bundles keep the ordinary layout, growing down
     from scratch_end (the end of the ordinary scratch), and saved h1 goes to
-    the slot's pair when the slot has one (single-layer slots).
+    the slot's pair when the slot has one (single-layer slots). A call with
+    more rows than the pairs hold (only possible with host-backed scratch) is
+    planned exactly as without ``die_mode``, from the top of the whole scratch
+    (``_tl_die_fits``).
     """
     rank_offsets = tl.arange(0, EP)
     rank_counts = tl.load(num_recv_tokens_per_rank_ptr + rank_offsets).to(tl.int64)
@@ -485,6 +527,10 @@ def _triton_get_blockscaled_forward_plan(
     x_row_size = x_row_q_size + x_row_scale_size
     h2_row_size = h2_row_q_size + h2_row_scale_size
     scratch_end = tl.load(buffer_offsets_ptr + num_activation_slots)
+    die_fits = tl.full((), True, tl.int1)
+    if die_mode:
+        die_fits = _tl_die_fits(rows, die_layout_ptr)
+        scratch_end = _tl_die_scratch_end(die_fits, scratch_end, die_layout_ptr)
     x_row_offset = scratch_end - x_row_size  # x_gathered row-quant (FC13 input)
     if mega:
         # The fused launch consumes both operands, so they must not alias.
@@ -514,33 +560,49 @@ def _triton_get_blockscaled_forward_plan(
         h2_s_row: tl.constexpr = (
             (intermediate_dim + sf_vec_size - 1) // sf_vec_size
         ) * scale_element_size
-        x_row_offset = _tl_die_place(
-            die_split_rows * x_q_row,
-            x_row_q_size,
-            die_layout_ptr,
-            DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+        x_row_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * x_q_row,
+                x_row_q_size,
+                die_layout_ptr,
+                DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+            ),
+            x_row_offset,
         )
-        h2_row_offset = _tl_die_place(
-            die_split_rows * h2_q_row,
-            h2_row_q_size,
-            die_layout_ptr,
-            DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+        h2_row_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * h2_q_row,
+                h2_row_q_size,
+                die_layout_ptr,
+                DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+            ),
+            h2_row_offset,
         )
-        x_row_scale_offset = _tl_die_place(
-            die_split_rows * x_s_row,
-            rows * x_s_row,
-            die_layout_ptr,
-            DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+        x_row_scale_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * x_s_row,
+                rows * x_s_row,
+                die_layout_ptr,
+                DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+            ),
+            x_row_scale_offset,
         )
-        h2_row_scale_offset = _tl_die_place(
-            die_split_rows * h2_s_row,
-            rows * h2_s_row,
-            die_layout_ptr,
-            DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+        h2_row_scale_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * h2_s_row,
+                rows * h2_s_row,
+                die_layout_ptr,
+                DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+            ),
+            h2_row_scale_offset,
         )
         # The row slot lives in its own pair: the column bundles grow down
         # from the end of the ordinary scratch.
-        row_slot_offset = scratch_end
+        row_slot_offset = tl.where(die_fits, scratch_end, row_slot_offset)
     die_h1_row: tl.constexpr = 2 * intermediate_dim * element_size
 
     zero = tl.zeros([], dtype=tl.int64)
@@ -575,13 +637,18 @@ def _triton_get_blockscaled_forward_plan(
                 )
             scratch_bottom = h2_staging_offset
         elif die_mode:
-            h1_offset = _tl_die_place(
-                die_split_rows * die_h1_row,
-                h1_size,
-                die_layout_ptr,
-                DIE_H1_PAIR_TL_CONSTEXPR,
+            ordinary_h1_offset = row_slot_offset - h1_size
+            h1_offset = tl.where(
+                die_fits,
+                _tl_die_place(
+                    die_split_rows * die_h1_row,
+                    h1_size,
+                    die_layout_ptr,
+                    DIE_H1_PAIR_TL_CONSTEXPR,
+                ),
+                ordinary_h1_offset,
             )
-            scratch_bottom = scratch_end
+            scratch_bottom = tl.where(die_fits, scratch_end, ordinary_h1_offset)
         else:
             h1_offset = row_slot_offset - h1_size
             scratch_bottom = h1_offset
@@ -590,9 +657,7 @@ def _triton_get_blockscaled_forward_plan(
         free_start = tl.load(buffer_offsets_ptr + microbatch_id)
         slot_end = tl.cast((microbatch_id + 1) * activation_slot_bytes, tl.int64)
         if die_mode:
-            slot_end = tl.load(
-                die_layout_ptr + DIE_SLOTS_TL_CONSTEXPR + 4 * microbatch_id
-            )
+            slot_end = _tl_die_slot_end(die_fits, die_layout_ptr, microbatch_id)
         saved_offset = microbatch_id * EP
         saved_bytes = tl.load(
             saved_activation_bytes_per_rank_ptr + saved_offset + rank_offsets
@@ -652,13 +717,22 @@ def _triton_get_blockscaled_forward_plan(
             new_free_start = x_offset + x_mem_size
             x_col_offset = row_slot_offset - x_col_q_size - x_col_scale_size
             if die_mode:
-                h1_offset = _tl_die_place(
-                    die_split_rows * die_h1_row,
-                    h1_size,
-                    die_layout_ptr,
-                    DIE_H1_PAIR_TL_CONSTEXPR,
+                ordinary_h1_offset = x_col_offset - h1_size
+                h1_offset = tl.where(
+                    die_fits,
+                    _tl_die_place(
+                        die_split_rows * die_h1_row,
+                        h1_size,
+                        die_layout_ptr,
+                        DIE_H1_PAIR_TL_CONSTEXPR,
+                    ),
+                    ordinary_h1_offset,
                 )
-                h2_col_offset = x_col_offset - h2_col_q_size - h2_col_scale_size
+                h2_col_offset = (
+                    tl.where(die_fits, x_col_offset, ordinary_h1_offset)
+                    - h2_col_q_size
+                    - h2_col_scale_size
+                )
             else:
                 h1_offset = x_col_offset - h1_size
                 h2_col_offset = h1_offset - h2_col_q_size - h2_col_scale_size
@@ -682,13 +756,20 @@ def _triton_get_blockscaled_forward_plan(
             x_col_offset = free_start
             if die_slot_pairs:
                 # h1 goes to this slot's die pair; the rest stacks as usual.
-                h1_offset = _tl_die_place(
-                    die_split_rows * die_h1_row,
-                    h1_size,
-                    die_layout_ptr,
-                    DIE_SLOTS_TL_CONSTEXPR + 4 * microbatch_id + 1,
+                ordinary_h1_offset = x_col_offset + x_col_q_size + x_col_scale_size
+                h1_offset = tl.where(
+                    die_fits,
+                    _tl_die_place(
+                        die_split_rows * die_h1_row,
+                        h1_size,
+                        die_layout_ptr,
+                        DIE_SLOTS_TL_CONSTEXPR + 4 * microbatch_id + 1,
+                    ),
+                    ordinary_h1_offset,
                 )
-                h2_col_offset = x_col_offset + x_col_q_size + x_col_scale_size
+                h2_col_offset = tl.where(
+                    die_fits, ordinary_h1_offset, ordinary_h1_offset + h1_size
+                )
             else:
                 h1_offset = x_col_offset + x_col_q_size + x_col_scale_size
                 h2_col_offset = h1_offset + h1_size
@@ -875,6 +956,8 @@ def _triton_get_blockscaled_backward_plan(
     With ``die_mode`` the row slot (x, h2, grad_h3, dxy), its scales, grad_h2
     and a recomputed h1 are placed in die pairs exactly as in the forward
     planner; the column bundles stack down from the end of the ordinary scratch.
+    A call with more rows than the pairs hold is planned as without
+    ``die_mode``, as in the forward planner.
     """
     padded_rows = tl.load(num_recv_tokens_ptr).to(tl.int64)
     tl.device_assert(padded_rows <= capacity_rows, "padded receive capacity exceeded")
@@ -884,8 +967,11 @@ def _triton_get_blockscaled_backward_plan(
     scratch_end = tl.load(buffer_offsets_ptr + num_activation_slots)
     free_start = tl.load(buffer_offsets_ptr + microbatch_id)
     slot_end = tl.cast((microbatch_id + 1) * activation_slot_bytes, tl.int64)
+    die_fits = tl.full((), True, tl.int1)
     if die_mode:
-        slot_end = tl.load(die_layout_ptr + DIE_SLOTS_TL_CONSTEXPR + 4 * microbatch_id)
+        die_fits = _tl_die_fits(rows, die_layout_ptr)
+        scratch_end = _tl_die_scratch_end(die_fits, scratch_end, die_layout_ptr)
+        slot_end = _tl_die_slot_end(die_fits, die_layout_ptr, microbatch_id)
 
     x_row_q_size, x_row_scale_size = _tl_row_quant_sizes(
         rows,
@@ -958,44 +1044,68 @@ def _triton_get_blockscaled_backward_plan(
         h2_s_row: tl.constexpr = (
             (intermediate_dim + sf_vec_size - 1) // sf_vec_size
         ) * scale_element_size
-        x_row_offset = _tl_die_place(
-            die_split_rows * x_q_row,
-            x_row_q_size,
-            die_layout_ptr,
-            DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+        x_row_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * x_q_row,
+                x_row_q_size,
+                die_layout_ptr,
+                DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+            ),
+            x_row_offset,
         )
         # Without recompute h2's descriptors are still built (never read).
-        h2_row_offset = _tl_die_place(
-            die_split_rows * h2_q_row,
-            h2_row_q_size,
-            die_layout_ptr,
-            DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+        h2_row_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * h2_q_row,
+                h2_row_q_size,
+                die_layout_ptr,
+                DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+            ),
+            h2_row_offset,
         )
-        dxy_row_offset = _tl_die_place(
-            die_split_rows * 2 * h2_q_row,
-            dxy_row_q_size,
-            die_layout_ptr,
-            DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+        dxy_row_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * 2 * h2_q_row,
+                dxy_row_q_size,
+                die_layout_ptr,
+                DIE_ROW_Q_PAIR_TL_CONSTEXPR,
+            ),
+            dxy_row_offset,
         )
-        x_row_scale_offset = _tl_die_place(
-            die_split_rows * x_s_row,
-            rows * x_s_row,
-            die_layout_ptr,
-            DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+        x_row_scale_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * x_s_row,
+                rows * x_s_row,
+                die_layout_ptr,
+                DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+            ),
+            x_row_scale_offset,
         )
-        h2_row_scale_offset = _tl_die_place(
-            die_split_rows * h2_s_row,
-            rows * h2_s_row,
-            die_layout_ptr,
-            DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+        h2_row_scale_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * h2_s_row,
+                rows * h2_s_row,
+                die_layout_ptr,
+                DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+            ),
+            h2_row_scale_offset,
         )
-        dxy_row_scale_offset = _tl_die_place(
-            die_split_rows * 2 * h2_s_row,
-            rows * 2 * h2_s_row,
-            die_layout_ptr,
-            DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+        dxy_row_scale_offset = tl.where(
+            die_fits,
+            _tl_die_place(
+                die_split_rows * 2 * h2_s_row,
+                rows * 2 * h2_s_row,
+                die_layout_ptr,
+                DIE_ROW_SCALE_PAIR_TL_CONSTEXPR,
+            ),
+            dxy_row_scale_offset,
         )
-        row_slot_offset = scratch_end
+        row_slot_offset = tl.where(die_fits, scratch_end, row_slot_offset)
     # Later DGRAD launches are serialized and reuse the row scratch.
     grad_h3_row_offset = x_row_offset  # grad_h3 row (FC2 DGRAD); reuses dead x_row slot
     grad_h3_row_scale_offset = x_row_scale_offset
@@ -1077,12 +1187,18 @@ def _triton_get_blockscaled_backward_plan(
             x_col_offset = cursor - x_col_q_size - x_col_scale_size
             cursor = x_col_offset
             if die_mode:
-                h1_offset = _tl_die_place(
-                    die_split_rows * 2 * intermediate_dim * element_size,
-                    h1_size,
-                    die_layout_ptr,
-                    DIE_H1_PAIR_TL_CONSTEXPR,
+                ordinary_h1_offset = cursor - h1_size
+                h1_offset = tl.where(
+                    die_fits,
+                    _tl_die_place(
+                        die_split_rows * 2 * intermediate_dim * element_size,
+                        h1_size,
+                        die_layout_ptr,
+                        DIE_H1_PAIR_TL_CONSTEXPR,
+                    ),
+                    ordinary_h1_offset,
                 )
+                cursor = tl.where(die_fits, cursor, ordinary_h1_offset)
             else:
                 h1_offset = cursor - h1_size
                 cursor = h1_offset
@@ -1096,12 +1212,18 @@ def _triton_get_blockscaled_backward_plan(
         grad_h3_col_offset = cursor - x_col_q_size - x_col_scale_size
         cursor = grad_h3_col_offset
         if die_mode:
-            grad_h2_offset = _tl_die_place(
-                die_split_rows * intermediate_dim * element_size,
-                grad_h2_size,
-                die_layout_ptr,
-                DIE_GRAD_H2_PAIR_TL_CONSTEXPR,
+            ordinary_grad_h2_offset = cursor - grad_h2_size
+            grad_h2_offset = tl.where(
+                die_fits,
+                _tl_die_place(
+                    die_split_rows * intermediate_dim * element_size,
+                    grad_h2_size,
+                    die_layout_ptr,
+                    DIE_GRAD_H2_PAIR_TL_CONSTEXPR,
+                ),
+                ordinary_grad_h2_offset,
             )
+            cursor = tl.where(die_fits, cursor, ordinary_grad_h2_offset)
         else:
             grad_h2_offset = cursor - grad_h2_size
             cursor = grad_h2_offset

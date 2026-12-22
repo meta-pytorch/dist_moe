@@ -408,9 +408,12 @@ class Config:
             domains), back the activation buffer with die-local memory and
             split each call's rows at their tile-aligned middle row R0: the
             row operands of rows below R0 live on die 0 and are processed by
-            die 0's SMs, the rest on die 1. Supports staged MXFP8 training
-            without host-backed scratch. On a GPU with one die it changes
-            nothing. Numerics are identical to placement off.
+            die 0's SMs, the rest on die 1. Supports staged MXFP8 training,
+            with or without host-backed scratch (``vmm``): a call that
+            receives more rows than the device scratch capacity is planned as
+            with placement off, from the top of scratch into host memory. On
+            a GPU with one die it changes nothing. Numerics are identical to
+            placement off.
     """
 
     max_num_local_input_tokens: int
@@ -572,11 +575,6 @@ class Config:
                     "die_placement supports staged MXFP8 training only "
                     "(block_scaled=BlockScaledConfig(pipeline='staged'), "
                     "inference=False)"
-                )
-            if self.vmm is not None:
-                raise ValueError(
-                    "die_placement cannot be combined with host-backed scratch "
-                    "(vmm) yet"
                 )
 
 
@@ -1444,6 +1442,11 @@ class Context:
             self._die_pool = None
             gc.collect()
             torch.cuda.empty_cache()
+            if self.memory_plan is not None and self.memory_plan.uses_host_scratch:
+                # A host section made this a VMM-backed buffer: release the
+                # device reservation the same way as the ordinary VMM buffer.
+                assert device.index is not None
+                self._vmm_teardown_device = device.index
         if self._vmm_pool is not None:
             assert self.activation_buffer is not None
             device = self.activation_buffer.buffer.device
@@ -1522,7 +1525,8 @@ def _die_layout(
 
     Placement applies only on a GPU with two dies; elsewhere the context uses
     the ordinary layout. The die layout keeps the ordinary slot size, so the
-    planner's recompute decisions are unchanged.
+    planner's recompute decisions are unchanged, and the plan's host scratch
+    (``Config.vmm``) becomes a host section below the device scratch.
 
     Raises:
         ValueError: If the GPU has two dies but fewer than two local experts.
@@ -1552,12 +1556,15 @@ def _die_layout(
         scratch_bytes=total - slots * slot_bytes,
         layers_per_slot=config.max_moe_layers_per_activation_slot,
         granule=die_allocation_granularity(device.index),
+        host_bytes=plan.host_scratch_bytes,
     )
     logger.info(
-        "die_placement: %.2f GiB buffer (ordinary %.2f GiB), %.2f GiB in die sections",
+        "die_placement: %.2f GiB buffer (ordinary %.2f GiB), %.2f GiB in die "
+        "sections, %.2f GiB host scratch",
         layout.total_bytes / 2**30,
-        total / 2**30,
+        (total + plan.host_scratch_bytes) / 2**30,
         layout.die_bytes() / 2**30,
+        layout.host_bytes / 2**30,
     )
     return layout
 
@@ -1750,7 +1757,14 @@ def create_context(  # noqa: C901
             _VMM_ACTIVE_DEVICES.add(device.index)
     vmm_prefetch: _VmmPrefetch | None = None
     try:
-        if uses_vmm and config.vmm is not None and config.vmm.prefetch:
+        # Die placement builds its own sections, host section included, once
+        # the device is known to have two dies; it allocates without prefetch.
+        if (
+            uses_vmm
+            and not config.die_placement
+            and config.vmm is not None
+            and config.vmm.prefetch
+        ):
             assert plan.vmm_device_prefix_bytes is not None
             assert plan.vmm_host_section_bytes is not None
             assert plan.vmm_device_scratch_section_bytes is not None
@@ -1775,7 +1789,33 @@ def create_context(  # noqa: C901
     vmm_pool = None
     die_pool = None
     raw_buffer = None
-    if uses_vmm:
+    try:
+        die_layout = _die_layout(config, plan, world_size, device)
+    except Exception:
+        if uses_vmm:
+            assert device.index is not None
+            _finish_vmm_device_teardown(device.index)
+        raise
+    if die_layout is not None:
+        from ._die_placement import allocate_buffer, register_buffer
+
+        try:
+            raw_buffer, die_pool = allocate_buffer(die_layout, device)
+            activation_buffer = ActivationBuffer.create_die_placed(
+                raw_buffer,
+                die_layout,
+                ep_size=world_size,
+                num_moe_layers=config.max_moe_layers_per_activation_slot,
+            )
+            register_buffer(activation_buffer.buffer)
+        except Exception:
+            raw_buffer = None
+            die_pool = None
+            if uses_vmm:
+                assert device.index is not None
+                _finish_vmm_device_teardown(device.index)
+            raise
+    elif uses_vmm:
         try:
             assert plan.vmm_device_prefix_bytes is not None
             assert plan.vmm_host_section_bytes is not None
@@ -1807,28 +1847,15 @@ def create_context(  # noqa: C901
             _finish_vmm_device_teardown(device.index)
             raise
     else:
-        die_layout = _die_layout(config, plan, world_size, device)
-        if die_layout is not None:
-            from ._die_placement import allocate_buffer, register_buffer
-
-            raw_buffer, die_pool = allocate_buffer(die_layout, device)
-            activation_buffer = ActivationBuffer.create_die_placed(
-                raw_buffer,
-                die_layout,
-                ep_size=world_size,
-                num_moe_layers=config.max_moe_layers_per_activation_slot,
-            )
-            register_buffer(activation_buffer.buffer)
-        else:
-            activation_buffer = ActivationBuffer.create(
-                total_size_in_bytes=plan.total_device_buffer_bytes,
-                ep_size=world_size,
-                device=device,
-                scratch_mem_size_in_bytes=plan.device_scratch_bytes,
-                num_activation_slots=config.num_activation_slots,
-                num_moe_layers=config.max_moe_layers_per_activation_slot,
-                inference_mode=config.inference,
-            )
+        activation_buffer = ActivationBuffer.create(
+            total_size_in_bytes=plan.total_device_buffer_bytes,
+            ep_size=world_size,
+            device=device,
+            scratch_mem_size_in_bytes=plan.device_scratch_bytes,
+            num_activation_slots=config.num_activation_slots,
+            num_moe_layers=config.max_moe_layers_per_activation_slot,
+            inference_mode=config.inference,
+        )
     activation_buffer.scratch_capacity_factor = plan.total_scratch_capacity_factor
     activation_buffer.model_config = _model_config(config, ep_size=world_size)
     if plan.inference_operand_bytes is not None:

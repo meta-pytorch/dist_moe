@@ -354,9 +354,13 @@ class ActivationBuffer:
 
     @property
     def scratch_region_size(self) -> int:
-        """Size in bytes of the shared scratch region (its ordinary part under die placement)."""
+        """Size in bytes of the shared scratch region.
+
+        Under die placement this is everything above the slots: the host
+        section (with host-backed scratch), the ordinary part and the pairs.
+        """
         if self.die_layout is not None:
-            return self.die_layout.scratch_general_end - self.die_layout.scratch_base
+            return self.die_layout.total_bytes - self.die_layout.scratch_base
         return (
             self.buffer.numel() - self.num_activation_slots * self.activation_slot_bytes
         )
@@ -656,7 +660,8 @@ class ActivationBuffer:
         """Wrap a die-placed buffer (``_die_placement.DieLayout``) for training.
 
         Args:
-            buffer: uint8 allocation of ``layout.total_bytes`` with die sections.
+            buffer: uint8 allocation of ``layout.total_bytes`` with die sections
+                (and a host section with host-backed scratch).
             layout: The die layout the planner follows.
             ep_size: Number of expert-parallel ranks.
             num_moe_layers: MoE layers per activation slot.
@@ -667,6 +672,14 @@ class ActivationBuffer:
         buffer = _normalize_aligned_buffer(buffer, required_size=layout.total_bytes)
         device = buffer.device
         N = len(layout.slot_starts)
+        # With host-backed scratch the host section sits below the device
+        # scratch (ordinary part and pairs), as in the ordinary VMM layout.
+        host_scratch_size = layout.host_bytes or None
+        device_scratch_size = (
+            layout.total_bytes - layout.scratch_base - layout.host_bytes
+            if host_scratch_size is not None
+            else None
+        )
         slot_ids = torch.arange(max(N, 1), dtype=torch.int64, device=device)
         placeholder = torch.zeros(N + 1, dtype=torch.int64, device=device)
         instance = cls(
@@ -683,6 +696,8 @@ class ActivationBuffer:
             num_moe_layers=num_moe_layers,
             _num_moe_layers_in_selected_slot=num_moe_layers,
             moe_layer_id=torch.zeros(N, dtype=torch.int64, device=device),
+            device_scratch_size=device_scratch_size,
+            host_scratch_size=host_scratch_size,
             die_layout=layout,
             die_layout_table=torch.tensor(
                 layout.table(), dtype=torch.int64, device=device

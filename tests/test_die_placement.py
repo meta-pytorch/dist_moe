@@ -8,13 +8,21 @@
 
 These are CPU tests. Execution on a GPU with two dies is covered by the
 isolated benchmark's ``locality="all"`` cases, whose numerics are checked
-against the dense reference like every other case.
+against the dense reference like every other case, and, with host-backed
+scratch, by ``test_dist_moe_vmm.DiePlacementHostScratchTest``.
 """
 
 import unittest
 
 import dist_moe
 import dist_moe.api as api_impl
+from dist_moe._activation_buffer_planner_kernel import (
+    DIE_CAPACITY_ROWS,
+    DIE_ROW_Q_PAIR,
+    DIE_SCRATCH_BASE,
+    DIE_SCRATCH_TOP,
+    DIE_SLOTS,
+)
 from dist_moe._die_placement import DiePair, plan_die_layout
 from dist_moe.kernels.locality import middle_split_group
 
@@ -38,7 +46,7 @@ def _config(**overrides) -> dist_moe.Config:
     return dist_moe.Config(**values)
 
 
-def _layout(config: dist_moe.Config, ep_size: int = 4):
+def _layout(config: dist_moe.Config, ep_size: int = 4, host_bytes: int = 0):
     plan = api_impl.plan_memory(config, ep_size)
     slots = config.num_activation_slots
     total, scratch = plan.total_device_buffer_bytes, plan.device_scratch_bytes
@@ -50,13 +58,14 @@ def _layout(config: dist_moe.Config, ep_size: int = 4):
         scratch_bytes=total - slots * slot_bytes,
         layers_per_slot=config.max_moe_layers_per_activation_slot,
         granule=_GRANULE,
+        host_bytes=host_bytes,
     )
     return layout, total
 
 
 class DiePlacementConfigTest(unittest.TestCase):
     def test_rejects_unsupported_modes(self) -> None:
-        """Placement is staged MXFP8 training only, and not with host scratch.
+        """Placement is staged MXFP8 training only, with or without host scratch.
 
         Each unsupported combination raises at Config construction, so no
         user can reach an untested path; the default (off) accepts everything.
@@ -68,6 +77,8 @@ class DiePlacementConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "bool"):
             _config(die_placement=1)
         self.assertFalse(_config(die_placement=False).die_placement)
+        vmm = dist_moe.VmmConfig(total_scratch_capacity_factor=4.0)
+        self.assertTrue(_config(vmm=vmm).die_placement)
 
 
 class DieLayoutTest(unittest.TestCase):
@@ -108,18 +119,62 @@ class DieLayoutTest(unittest.TestCase):
                 self.assertEqual(layout.row_scale.end, layout.row.start)
 
     def test_table_matches_layout(self) -> None:
-        """The planner table lists each pair as (start, boundary, end) and each slot's end."""
+        """The planner table lists each pair as (start, boundary, end) and each slot's end.
+
+        It also carries the rows every pair holds and the buffer end, which
+        the planner uses for a call that does not fit the pairs.
+        """
         layout, _ = _layout(_config())
         table = layout.table()
-        self.assertEqual(table[0], layout.scratch_base)
+        self.assertEqual(table[DIE_SCRATCH_BASE], layout.scratch_base)
         self.assertEqual(
-            table[10:13], [layout.row.start, layout.row.boundary, layout.row.end]
+            table[DIE_ROW_Q_PAIR : DIE_ROW_Q_PAIR + 3],
+            [layout.row.start, layout.row.boundary, layout.row.end],
         )
+        self.assertEqual(table[DIE_CAPACITY_ROWS], layout.capacity_rows)
+        self.assertEqual(table[DIE_SCRATCH_TOP], layout.total_bytes)
         pair = layout.slot_pairs[0]
         self.assertEqual(
-            table[13:17],
+            table[DIE_SLOTS : DIE_SLOTS + 4],
             [layout.slot_general_ends[0], pair.start, pair.boundary, pair.end],
         )
+
+    def test_host_section_sits_between_slots_and_scratch(self) -> None:
+        """With host-backed scratch the host section follows the slots.
+
+        Exact equality: the host section starts the scratch, is whole
+        granules, and shifts every scratch piece up by exactly its size, so
+        the device part and the pairs are the same as without it. The pairs
+        hold the device capacity (``device_scratch_capacity_rows``); a call
+        with more rows is planned through the whole scratch, host included.
+        """
+        # Device factor 1.0: at 2.0 this shape already reaches the receive
+        # cap (T * EP * min(top_k, local experts) rows), leaving no host part.
+        vmm = dist_moe.VmmConfig(total_scratch_capacity_factor=4.0)
+        config = _config(vmm=vmm, device_scratch_capacity_factor=1.0)
+        plan = api_impl.plan_memory(config, 4)
+        self.assertLess(
+            plan.device_scratch_capacity_rows, plan.total_scratch_capacity_rows
+        )
+        self.assertGreater(plan.host_scratch_bytes, 0)
+        plain, _ = _layout(config)
+        layout, _ = _layout(config, host_bytes=plan.host_scratch_bytes)
+        host = layout.host_bytes
+        self.assertEqual(host % _GRANULE, 0)
+        self.assertGreaterEqual(host, plan.host_scratch_bytes)
+        self.assertLess(host - plan.host_scratch_bytes, _GRANULE)
+        self.assertEqual(layout.scratch_base, plain.scratch_base)
+        self.assertEqual(layout.total_bytes, plain.total_bytes + host)
+        self.assertEqual(layout.row.start, plain.row.start + host)
+        self.assertEqual(layout.capacity_rows, plan.device_scratch_capacity_rows)
+        kinds = [kind for _, kind in layout.sections()]
+        self.assertEqual(kinds.count("host"), 1)
+        host_index = kinds.index("host")
+        # The slot's h1 pair ends below it; the ordinary scratch follows it.
+        self.assertEqual(
+            kinds[host_index - 1 : host_index + 2], ["die1", "host", "device"]
+        )
+        self.assertEqual(layout.die_bytes(), plain.die_bytes())
 
 
 class MiddleSplitTest(unittest.TestCase):

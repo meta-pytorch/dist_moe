@@ -27,6 +27,14 @@ Pairs hold the row slot (x, h2, grad_h3 and dxy rows), its scale factors,
 grad_h2, a recomputed h1 and, when every activation slot holds one MoE layer,
 the saved h1. Column copies, saved h3 and slot inputs stay in ordinary memory.
 Expert weights are not placed: they stay where the caller put them.
+
+Every pair holds the device scratch capacity (``Config.device_scratch_capacity_factor``).
+With host-backed scratch (``Config.vmm``) a pinned host section sits between
+the activation slots and the scratch, exactly where the ordinary VMM layout
+puts it. A call that receives more rows than the pairs hold is planned as with
+placement off for that call: its operands fill the scratch from the top down,
+through the die sections and into host memory. That call is correct but not
+die-local; the next call that fits uses the pairs again.
 """
 
 import dataclasses
@@ -39,11 +47,13 @@ import torch
 
 from ._activation_buffer import _align_bytes, ModelConfig
 from ._activation_buffer_planner_kernel import (
+    DIE_CAPACITY_ROWS,
     DIE_GRAD_H2_PAIR,
     DIE_H1_PAIR,
     DIE_ROW_Q_PAIR,
     DIE_ROW_SCALE_PAIR,
     DIE_SCRATCH_BASE,
+    DIE_SCRATCH_TOP,
     DIE_SLOTS,
 )
 
@@ -252,10 +262,12 @@ class DieLayout:
     """Byte layout of a die-placed activation buffer.
 
     Every slot keeps its ordinary part (saved inputs, column copies, h3) and,
-    for single-layer slots, an h1 pair. Scratch keeps an ordinary part (column
-    copies) followed by the h1, grad_h2, row-scale and row pairs. The row-scale
-    pair sits just below the row pair because the kernels' range check covers
-    the scales' full reserved extent, which may run past the scale pair.
+    for single-layer slots, an h1 pair. Scratch starts at ``scratch_base`` with
+    the host section (``host_bytes``, zero without host-backed scratch), then
+    an ordinary part (column copies) followed by the h1, grad_h2, row-scale and
+    row pairs. The row-scale pair sits just below the row pair because the
+    kernels' range check covers the scales' full reserved extent, which may run
+    past the scale pair. Every pair holds ``capacity_rows`` rows.
     """
 
     granule: int
@@ -264,6 +276,8 @@ class DieLayout:
     slot_general_ends: tuple[int, ...]
     slot_pairs: tuple[DiePair, ...] | None
     scratch_base: int
+    host_bytes: int
+    capacity_rows: int
     scratch_general_end: int
     h1: DiePair
     grad_h2: DiePair
@@ -275,6 +289,8 @@ class DieLayout:
         """Planner layout table (see ``_activation_buffer_planner_kernel``)."""
         table = [0] * (DIE_SLOTS + 4 * len(self.slot_starts))
         table[DIE_SCRATCH_BASE] = self.scratch_base
+        table[DIE_CAPACITY_ROWS] = self.capacity_rows
+        table[DIE_SCRATCH_TOP] = self.total_bytes
         for index, pair in (
             (DIE_H1_PAIR, self.h1),
             (DIE_GRAD_H2_PAIR, self.grad_h2),
@@ -292,7 +308,7 @@ class DieLayout:
         return table
 
     def sections(self) -> list[tuple[int, str]]:
-        """Physical sections in address order: ``(bytes, "device"|"die0"|"die1")``."""
+        """Physical sections in address order: ``(bytes, "device"|"host"|"die0"|"die1")``."""
         out: list[tuple[int, str]] = []
         for k, start in enumerate(self.slot_starts):
             out.append((self.slot_general_ends[k] - start, "device"))
@@ -302,7 +318,10 @@ class DieLayout:
                     (pair.boundary - pair.start, "die0"),
                     (pair.end - pair.boundary, "die1"),
                 ]
-        out.append((self.scratch_general_end - self.scratch_base, "device"))
+        if self.host_bytes:
+            out.append((self.host_bytes, "host"))
+        general_start = self.scratch_base + self.host_bytes
+        out.append((self.scratch_general_end - general_start, "device"))
         for pair in (self.h1, self.grad_h2, self.row_scale, self.row):
             out += [
                 (pair.boundary - pair.start, "die0"),
@@ -313,7 +332,9 @@ class DieLayout:
 
     def die_bytes(self) -> int:
         """Bytes in die sections (half on each die)."""
-        return sum(size for size, kind in self.sections() if kind != "device")
+        return sum(
+            size for size, kind in self.sections() if kind not in ("device", "host")
+        )
 
 
 def _ceil(value: int, multiple: int) -> int:
@@ -341,6 +362,7 @@ def plan_die_layout(
     scratch_bytes: int,
     layers_per_slot: int,
     granule: int,
+    host_bytes: int = 0,
 ) -> DieLayout:
     """Lay out a die-placed buffer with the same pieces as the ordinary one.
 
@@ -358,6 +380,8 @@ def plan_die_layout(
         layers_per_slot: MoE layers sharing one slot; saved h1 gets a pair only
             when this is 1.
         granule: VMM granularity (2 MiB on current GPUs).
+        host_bytes: Host-backed overflow scratch (``MemoryPlan.host_scratch_bytes``),
+            placed between the slots and the scratch; 0 without ``Config.vmm``.
 
     Returns:
         The die layout.
@@ -404,6 +428,8 @@ def plan_die_layout(
             cursor = pair.end
 
     scratch_base = cursor
+    host = _ceil(host_bytes, granule)
+    cursor += host
     pair_bytes = sum(
         2 * _ceil(-(-size // 2), granule)
         for size in (h1_bytes, grad_h2_bytes, row_scale_bytes, row_bytes)
@@ -422,6 +448,8 @@ def plan_die_layout(
         slot_general_ends=tuple(slot_ends),
         slot_pairs=tuple(slot_pairs) if with_pairs else None,
         scratch_base=scratch_base,
+        host_bytes=host,
+        capacity_rows=capacity,
         scratch_general_end=scratch_general_end,
         h1=h1,
         grad_h2=grad_h2,
@@ -441,7 +469,12 @@ def allocate_buffer(
     """
     from ._vmm import configured_vmm_pool, Location, SectionSpec
 
-    kinds = {"device": Location.DEVICE, "die0": Location.DIE0, "die1": Location.DIE1}
+    kinds = {
+        "device": Location.DEVICE,
+        "host": Location.HOST,
+        "die0": Location.DIE0,
+        "die1": Location.DIE1,
+    }
     sections = [SectionSpec(size, kinds[kind]) for size, kind in layout.sections()]
     with configured_vmm_pool(sections) as pool:
         with torch.cuda.use_mem_pool(pool):
