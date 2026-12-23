@@ -15,6 +15,7 @@ parameters (the ``swiglu_epilogue.py`` convention).
 
 import cutlass
 import cutlass.cute as cute
+from .locality import ld_preferred_fetch
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
 from cutlass.cutlass_dsl import dsl_user_op, T
@@ -232,6 +233,39 @@ def _load_gather_row_as_b16x2(
             )
             for i in cutlass.range_constexpr(chunk_pairs):
                 values[chunk * chunk_pairs + i] = loaded[i]
+
+
+@cute.jit
+def _dispatch_quant_fetch_group_tile_id_ld(
+    mWorkCounter: cute.Tensor,
+    tile_smem_ptr: cute.Pointer,
+    quant_group: cutlass.Int32,
+    quant_group_lane: cutlass.Int32,
+    ld_die: cutlass.Int32,
+    ld_split: cutlass.Int32,
+    ld_total: cutlass.Int32,
+    DISPATCH_QUANT_SYNC_BAR: cutlass.Constexpr[int],
+    DISPATCH_QUANT_GROUP_THREADS: cutlass.Constexpr[int],
+) -> cutlass.Int32:
+    """Die-aware ``_dispatch_quant_fetch_group_tile_id`` (see ``locality.py``):
+    the group leader draws from its die's work counter first, then from the
+    other die's; ``ld_total`` means both ranges are exhausted."""
+    barrier_id = DISPATCH_QUANT_SYNC_BAR + quant_group
+    group_tile_smem_ptr = tile_smem_ptr + quant_group
+    if quant_group_lane == cutlass.Int32(0):
+        work_counter_ptr = cute.recast_ptr(mWorkCounter.iterator, dtype=cutlass.Uint32)
+        tile_idx_raw = ld_preferred_fetch(
+            work_counter_ptr, ld_die, ld_split, ld_total, cutlass.Uint32
+        )
+        cute.arch.store(group_tile_smem_ptr, cutlass.Int32(tile_idx_raw), ss="cta")
+    cute.arch.barrier(
+        barrier_id=barrier_id, number_of_threads=DISPATCH_QUANT_GROUP_THREADS
+    )
+    tile_idx = cute.arch.load(group_tile_smem_ptr, cutlass.Int32, ss="cta")
+    cute.arch.barrier(
+        barrier_id=barrier_id, number_of_threads=DISPATCH_QUANT_GROUP_THREADS
+    )
+    return tile_idx
 
 
 @cute.jit

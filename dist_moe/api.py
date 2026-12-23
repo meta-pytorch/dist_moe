@@ -404,6 +404,16 @@ class Config:
             inference routing, layouts, formats, and scratch-only planning.
             Per-call `torch.no_grad()` evaluation on a training context is
             supported independently and does not consume activation slots.
+        die_placement: Experimental. On GPUs with two dies (locality
+            domains), back the activation buffer with die-local memory and
+            split each call's rows at their tile-aligned middle row R0: the
+            row operands of rows below R0 live on die 0 and are processed by
+            die 0's SMs, the rest on die 1. Supports staged MXFP8 training,
+            with or without host-backed scratch (``vmm``): a call that
+            receives more rows than the device scratch capacity is planned as
+            with placement off, from the top of scratch into host memory. On
+            a GPU with one die it changes nothing. Numerics are identical to
+            placement off.
     """
 
     max_num_local_input_tokens: int
@@ -427,6 +437,7 @@ class Config:
     inference: bool = False
     situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT
     situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT
+    die_placement: bool = False
 
     def __post_init__(self) -> None:  # noqa: C901
         """Validate static execution parameters.
@@ -551,6 +562,20 @@ class Config:
             raise ValueError("block-scaled SiTU-GLU supports MXFP8 E4M3 only")
         if self.block_scaled is not None:
             _validate_block_scaled_config(self)
+        if not isinstance(self.die_placement, bool):
+            raise TypeError("die_placement must be a bool")
+        if self.die_placement:
+            if (
+                self.block_scaled is None
+                or self.block_scaled.format is not BlockScaledFormat.MXFP8_E4M3
+                or self.block_scaled.pipeline != "staged"
+                or self.inference
+            ):
+                raise ValueError(
+                    "die_placement supports staged MXFP8 training only "
+                    "(block_scaled=BlockScaledConfig(pipeline='staged'), "
+                    "inference=False)"
+                )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1251,6 +1276,8 @@ class Context:
         memory_plan: Resolved activation, device-scratch, and host-scratch layout.
         _context_id: Process-local custom-operation identifier.
         _vmm_pool: Private PyTorch memory pool owning a VMM allocation.
+        _die_pool: Private PyTorch memory pool owning a die-placed activation
+            buffer (Config.die_placement).
         _closed: Whether this context has been closed.
         _vmm_teardown_device: Device whose failed VMM teardown remains retryable.
     """
@@ -1262,6 +1289,7 @@ class Context:
     memory_plan: MemoryPlan | None
     _context_id: str
     _vmm_pool: Any | None = None
+    _die_pool: Any | None = None
     _closed: bool = False
     _vmm_teardown_device: int | None = None
 
@@ -1399,6 +1427,26 @@ class Context:
         ):
             return
         self._closed = True
+        if self._die_pool is not None:
+            from ._die_placement import unregister_buffer
+
+            assert self.activation_buffer is not None
+            device = self.activation_buffer.buffer.device
+            torch.cuda.synchronize(device)
+            unregister_buffer(self.activation_buffer.buffer)
+            # Drop the tensor before the MemPool so its free callback unmaps
+            # the virtual range while the allocator remains alive.
+            self.activation_buffer.buffer = torch.empty(
+                0, dtype=torch.uint8, device=device
+            )
+            self._die_pool = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            if self.memory_plan is not None and self.memory_plan.uses_host_scratch:
+                # A host section made this a VMM-backed buffer: release the
+                # device reservation the same way as the ordinary VMM buffer.
+                assert device.index is not None
+                self._vmm_teardown_device = device.index
         if self._vmm_pool is not None:
             assert self.activation_buffer is not None
             device = self.activation_buffer.buffer.device
@@ -1465,6 +1513,60 @@ def _finish_vmm_device_teardown(device_index: int) -> None:
         )
     with _CONTEXT_LOCK:
         _VMM_ACTIVE_DEVICES.discard(device_index)
+
+
+def _die_layout(
+    config: Config,
+    plan: MemoryPlan,
+    world_size: int,
+    device: torch.device,
+) -> Any:
+    """Die layout for ``Config.die_placement`` on this GPU, or None.
+
+    Placement applies only on a GPU with two dies; elsewhere the context uses
+    the ordinary layout. The die layout keeps the ordinary slot size, so the
+    planner's recompute decisions are unchanged, and the plan's host scratch
+    (``Config.vmm``) becomes a host section below the device scratch.
+
+    Raises:
+        ValueError: If the GPU has two dies but fewer than two local experts.
+    """
+    if not config.die_placement:
+        return None
+    from ._die_placement import locality_domain_count, plan_die_layout
+    from ._vmm import die_allocation_granularity
+
+    assert device.index is not None
+    if locality_domain_count(device.index) != 2:
+        logger.info("die_placement: device %s has one die; placement is off", device)
+        return None
+    num_local_experts = config.num_experts // world_size
+    if num_local_experts < 2:
+        raise ValueError(
+            f"die_placement needs at least two experts per GPU, got {num_local_experts}"
+        )
+    total = plan.total_device_buffer_bytes
+    scratch = plan.device_scratch_bytes
+    slots = config.num_activation_slots
+    slot_bytes = (total - scratch) // slots // _MEMORY_ALIGNMENT * _MEMORY_ALIGNMENT
+    layout = plan_die_layout(
+        _model_config(config, ep_size=world_size),
+        num_activation_slots=slots,
+        activation_slot_bytes=slot_bytes,
+        scratch_bytes=total - slots * slot_bytes,
+        layers_per_slot=config.max_moe_layers_per_activation_slot,
+        granule=die_allocation_granularity(device.index),
+        host_bytes=plan.host_scratch_bytes,
+    )
+    logger.info(
+        "die_placement: %.2f GiB buffer (ordinary %.2f GiB), %.2f GiB in die "
+        "sections, %.2f GiB host scratch",
+        layout.total_bytes / 2**30,
+        (total + plan.host_scratch_bytes) / 2**30,
+        layout.die_bytes() / 2**30,
+        layout.host_bytes / 2**30,
+    )
+    return layout
 
 
 def _allocate_vmm_buffer(
@@ -1655,7 +1757,14 @@ def create_context(  # noqa: C901
             _VMM_ACTIVE_DEVICES.add(device.index)
     vmm_prefetch: _VmmPrefetch | None = None
     try:
-        if uses_vmm and config.vmm is not None and config.vmm.prefetch:
+        # Die placement builds its own sections, host section included, once
+        # the device is known to have two dies; it allocates without prefetch.
+        if (
+            uses_vmm
+            and not config.die_placement
+            and config.vmm is not None
+            and config.vmm.prefetch
+        ):
             assert plan.vmm_device_prefix_bytes is not None
             assert plan.vmm_host_section_bytes is not None
             assert plan.vmm_device_scratch_section_bytes is not None
@@ -1678,8 +1787,35 @@ def create_context(  # noqa: C901
             _finish_vmm_device_teardown(device.index)
         raise
     vmm_pool = None
+    die_pool = None
     raw_buffer = None
-    if uses_vmm:
+    try:
+        die_layout = _die_layout(config, plan, world_size, device)
+    except Exception:
+        if uses_vmm:
+            assert device.index is not None
+            _finish_vmm_device_teardown(device.index)
+        raise
+    if die_layout is not None:
+        from ._die_placement import allocate_buffer, register_buffer
+
+        try:
+            raw_buffer, die_pool = allocate_buffer(die_layout, device)
+            activation_buffer = ActivationBuffer.create_die_placed(
+                raw_buffer,
+                die_layout,
+                ep_size=world_size,
+                num_moe_layers=config.max_moe_layers_per_activation_slot,
+            )
+            register_buffer(activation_buffer.buffer)
+        except Exception:
+            raw_buffer = None
+            die_pool = None
+            if uses_vmm:
+                assert device.index is not None
+                _finish_vmm_device_teardown(device.index)
+            raise
+    elif uses_vmm:
         try:
             assert plan.vmm_device_prefix_bytes is not None
             assert plan.vmm_host_section_bytes is not None
@@ -1741,6 +1877,7 @@ def create_context(  # noqa: C901
             context_id=context_id,
             vmm_pool=vmm_pool,
         )
+        context._die_pool = die_pool
         _register_context(context_id, context)
     return context
 
@@ -4457,6 +4594,7 @@ def prepare_block_scaled_weight(
     fuse_swiglu: bool = False,
     weight_block_size: Literal["1x32", "32x32"] | None = None,
     out: PreparedWeight | None = None,
+    die_split: bool = False,
 ) -> PreparedWeight:
     """Prepare caller-owned block-scaled FPROP and DGRAD operands.
 
@@ -4488,13 +4626,23 @@ def prepare_block_scaled_weight(
             weight, shape, format, and device. Refill preserves the identical
             storage tensors and returns a prepared wrapper associated with
             ``weight``. It is unavailable for inference and NVFP4.
+        die_split: Experimental. On a GPU with two dies (locality domains),
+            allocate the new MXFP8 training qdata and both scale layouts with
+            experts ``[0, E/2)`` in die 0's memory and the rest in die 1's,
+            and quantize directly into them. This pays off with
+            ``Config(die_placement=True)``, whose kernels run each call's
+            leading experts on die 0's SMs. A GPU with one die, or a weight under
+            16 MiB of operands, gets ordinary memory. With ``out``, refill
+            writes into ``out``'s existing memory and ``die_split`` has no
+            effect. MXFP8 training only.
 
     Returns:
         Prepared weight accepted by :func:`routed_experts`.
 
     Raises:
-        ValueError: If ``weight`` or ``out`` violates the selected format,
-            shape, dtype, device, contiguity, inference, or refill contract.
+        ValueError: If ``weight``, ``out`` or ``die_split`` violates the
+            selected format, shape, dtype, device, contiguity, inference, or
+            refill contract.
     """
     from ._blockscaled import _prepare_blockscaled_weight as prepare
 
@@ -4505,4 +4653,5 @@ def prepare_block_scaled_weight(
         fuse_swiglu=fuse_swiglu,
         weight_block_size=weight_block_size,
         out=out,
+        die_split=die_split,
     )

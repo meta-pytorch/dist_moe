@@ -24,6 +24,12 @@ import cutlass.torch as cutlass_torch
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from .locality import (
+    get_ld_middle_split,
+    get_ld_sm_mask,
+    get_ld_split_group,
+    get_row_stage_store_cop,
+)
 from ..formats import (
     SITU_GLU_GATE_BETA_DEFAULT,
     SITU_GLU_UP_BETA_DEFAULT,
@@ -149,9 +155,10 @@ def _allocate_dispatch_counter_workspace(
     min_rows: int = 0,
     zero_in_prepare: bool = False,
     counter_storage: torch.Tensor | None = None,
+    ld_split: bool = False,
 ):
     grid_size = max(num_clusters * NUM_CTAS, min_rows)
-    counter_splits = _dispatch_counter_storage_splits(done_counter_size)
+    counter_splits = _dispatch_counter_storage_splits(done_counter_size, ld_split)
     required_counter_count = sum(counter_splits)
     use_precleared_storage = counter_storage is not None
     if counter_storage is None:
@@ -185,8 +192,12 @@ def _allocate_dispatch_counter_workspace(
     )
 
 
-def _dispatch_counter_storage_splits(done_counter_size: int) -> tuple[int, int, int]:
-    return (1, 1, done_counter_size)
+def _dispatch_counter_storage_splits(
+    done_counter_size: int, ld_split: bool = False
+) -> tuple[int, int, int]:
+    # Die-aware scheduling keeps one tile counter and one work counter per die.
+    n = 2 if ld_split else 1
+    return (n, n, done_counter_size)
 
 
 def _validate_precleared_counter_storage(
@@ -346,6 +357,10 @@ def _get_dist_blockscaled_kernel(
     interleaved_fc13: bool = False,
     vector_dispatch_scale_copy: bool = False,
     schedule_rotation: bool = True,
+    ld_split_group: int = 0,
+    row_stage_store_cop="cs",
+    ld_sm_mask: tuple = (),
+    ld_middle_split: bool = False,
 ) -> DistBlockScaledGroupedGemmKernel:
     nvfp4_high_throughput = nvfp4_high_throughput and (
         blockscaled_dispatch
@@ -366,6 +381,10 @@ def _get_dist_blockscaled_kernel(
         interleaved_fc13,
         vector_dispatch_scale_copy,
         schedule_rotation,
+        ld_split_group,
+        row_stage_store_cop,
+        ld_sm_mask,
+        ld_middle_split,
     )
     inst = _DIST_BLOCKSCALED_KERNEL_CACHE.get(key)
     if inst is None:
@@ -386,6 +405,12 @@ def _get_dist_blockscaled_kernel(
         )
         if vector_dispatch_scale_copy:
             inst.VECTOR_DISPATCH_SCALE_COPY = True
+        if ld_split_group:
+            inst.LD_SPLIT_GROUP = int(ld_split_group)
+            inst.LD_SM_MASK = tuple(ld_sm_mask)
+            inst.LD_MIDDLE_SPLIT = bool(ld_middle_split)
+        if row_stage_store_cop != "cs":
+            inst.DISPATCH_ROW_STORE_COP = row_stage_store_cop
         _DIST_BLOCKSCALED_KERNEL_CACHE[key] = inst
     return inst
 
@@ -738,10 +763,19 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
             combine_swiglu_k=combine_swiglu_k,
             c_stage_dtype=c_stage_dtype,
         )
+    ld_split_group = get_ld_split_group()
+    if ld_split_group and not (use_combine_swiglu and 0 < ld_split_group < problem.G):
+        raise ValueError(
+            "die-aware scheduling needs a SwiGLU combine kernel and a split "
+            f"inside the {problem.G} experts (got {ld_split_group})"
+        )
     kernel = _get_dist_blockscaled_kernel(
         config=cfg,
         problem_type=problem_type,
         mode=mode,
+        ld_split_group=ld_split_group,
+        ld_sm_mask=get_ld_sm_mask() if ld_split_group else (),
+        ld_middle_split=get_ld_middle_split() if ld_split_group else False,
         format=kernel_format,
         force_n_major=force_n_major,
         num_n_clusters=num_n_clusters,
@@ -771,6 +805,7 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
             min_rows=problem.G if use_device_tensormaps else 0,
             zero_in_prepare=use_device_tensormaps,
             counter_storage=counter_storage,
+            ld_split=bool(ld_split_group),
         )
     else:
         counter, tensormaps = _allocate_workspace(
@@ -1076,6 +1111,9 @@ def _fused_dist_blockscaled_grouped_gemm_combine_impl(  # noqa: C901
         pre_shuffled_rows,
         fp4_rows_cache_key,
         wide_q_words,
+        ld_split_group,
+        get_ld_sm_mask() if ld_split_group else (),
+        get_ld_middle_split() if ld_split_group else False,
     )
     _PROBLEM_NAMES = {
         _FPROP: "fprop",
@@ -1469,10 +1507,20 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
             combine_swiglu_k=None,
             c_stage_dtype=out_dtype,
         )
+    ld_split_group = get_ld_split_group()
+    row_stage_store_cop = get_row_stage_store_cop()
+    if ld_split_group and not 0 < ld_split_group < problem.G:
+        raise ValueError(
+            f"ld_split_groups({ld_split_group}) must split the {problem.G} experts"
+        )
     kernel = _get_dist_blockscaled_kernel(
         config=cfg,
         problem_type=problem_type,
         mode=DistBlockScaledGroupedGemmKernel.DISPATCH_MODE,
+        ld_split_group=ld_split_group,
+        row_stage_store_cop=row_stage_store_cop,
+        ld_sm_mask=get_ld_sm_mask() if ld_split_group else (),
+        ld_middle_split=get_ld_middle_split() if ld_split_group else False,
         format=kernel_format,
         force_n_major=force_n_major,
         num_n_clusters=num_n_clusters,
@@ -1507,6 +1555,7 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
         min_rows=problem.G if use_device_tensormaps else 0,
         zero_in_prepare=use_device_tensormaps,
         counter_storage=counter_storage,
+        ld_split=bool(ld_split_group),
     )
     launch_tensors = _make_launch_tensor_bundle(
         a=a,
@@ -1703,6 +1752,10 @@ def _fused_dist_blockscaled_grouped_gemm_dispatch_quant_impl(  # noqa: C901
         "dist_dispatch_quant",
         fp4_rows_cache_key,
         pre_shuffled_rows,
+        ld_split_group,
+        row_stage_store_cop,
+        get_ld_sm_mask() if ld_split_group else (),
+        get_ld_middle_split() if ld_split_group else False,
     )
     _PROBLEM_NAMES = {
         _FPROP: "fprop",

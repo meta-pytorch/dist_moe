@@ -73,6 +73,7 @@ def quantize_for_format(
     gather_dtype: torch.dtype | None = None,
     local_rank: int = 0,
     world_size: int = 1,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> QuantizedTensor | tuple[QuantizedTensor, QuantizedTensor]:
     """Quantize a local tensor or zero-copy peer-gather pointer table.
 
@@ -86,6 +87,9 @@ def quantize_for_format(
         gather_dtype: Logical source dtype for pointer-table input.
         local_rank: Rank encoded in zero-copy pointer metadata.
         world_size: Number of ranks encoded in zero-copy pointer metadata.
+        outputs: Optional caller-allocated row qdata, row scales and column
+            scales for two-dimensional MXFP8 quantization of a local tensor.
+            The kernel writes into them, and the result views them.
     Returns:
         One quantized pair, or column and row pairs for two-axis modes.
 
@@ -110,6 +114,10 @@ def quantize_for_format(
         else BlockScaledProducer.IDENTITY.value
     )
     if row_fast_path:
+        if outputs is not None:
+            raise NotImplementedError(
+                "outputs supports 2D-tile MXFP8 quantization of a local tensor"
+            )
         return quantize_block_scaled(
             x,
             format=format,
@@ -133,6 +141,7 @@ def quantize_for_format(
         local_rank=local_rank,
         world_size=world_size,
         half_range_scale=half_range_scale,
+        outputs=outputs,
     )
 
 

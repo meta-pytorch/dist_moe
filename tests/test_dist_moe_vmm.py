@@ -1359,3 +1359,167 @@ class DistMoeVmmAllocationTest(unittest.TestCase):
             self.assertGreater(overflow.host_scratch_used, 0)
         finally:
             context.close()
+
+
+def _has_two_dies() -> bool:
+    """Return whether the current GPU runs SM100 kernels and has two dies."""
+    if not _is_blackwell():
+        return False
+    from dist_moe._vmm import locality_domain_count
+
+    return locality_domain_count(torch.cuda.current_device()) == 2
+
+
+@pytest.mark.gpus_needed_4
+@pytest.mark.gb10x
+@unittest.skipUnless(_has_two_dies(), "Blackwell-class GPU with two dies required")
+class DiePlacementHostScratchTest(unittest.TestCase):
+    """Die placement with host-backed scratch on an exclusively reserved host.
+
+    The buffer is die sections plus one host section between the activation
+    slots and the scratch. A call that fits the die pairs never touches host
+    memory; a larger call is planned as with placement off, down into it.
+    """
+
+    # Hidden size 1024 keeps the die device part (each die half of a pair is
+    # whole granules) small next to the scratch an overflowing call needs.
+    num_tokens = 2048
+    hidden = 1024
+
+    def setUp(self) -> None:
+        """Create the fake single-rank group and shared inputs."""
+        dist.init_process_group(
+            backend="fake",
+            store=dist.HashStore(),
+            rank=0,
+            world_size=1,
+        )
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        generator = torch.Generator(device=self.device).manual_seed(23)
+
+        def randn(*shape: int, scale: float = 1.0) -> torch.Tensor:
+            """Return a bf16 leaf tensor drawn from the shared generator."""
+            values = torch.randn(*shape, generator=generator, device=self.device)
+            return (values * scale).to(torch.bfloat16).requires_grad_(True)
+
+        hidden = inter = self.hidden
+        self.x = randn(self.num_tokens, hidden)
+        self.w13 = randn(2, 2 * inter, hidden, scale=0.05)
+        self.w2 = randn(2, hidden, inter, scale=0.05)
+        self.scores = torch.full(
+            (self.num_tokens, 2), 0.5, dtype=torch.float32, device=self.device
+        ).requires_grad_(True)
+        # Every token goes to both experts, so the die split is the middle row.
+        self.ids = (
+            torch.tensor([0, 1], device=self.device)
+            .expand(self.num_tokens, 2)
+            .contiguous()
+        )
+
+    def tearDown(self) -> None:
+        """Release VMM state and the fake process group after each test."""
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        reset_state()
+
+    def _config(self, **overrides: Any) -> dist_moe.Config:
+        """Staged MXFP8 training with two experts and saved activations."""
+        values: dict[str, Any] = {
+            "max_num_local_input_tokens": self.num_tokens,
+            "hidden_dim": self.hidden,
+            "intermediate_dim": self.hidden,
+            "top_k": 2,
+            "num_experts": 2,
+            "max_moe_layers_per_activation_slot": 1,
+            "activation_slot_capacity_factor": 1.0,
+            "block_scaled": dist_moe.BlockScaledConfig(pipeline="staged"),
+        }
+        values.update(overrides)
+        return _config(**values)
+
+    def _run(self, config: dist_moe.Config, token_counts: tuple[int, ...]) -> dict:
+        """Run one training call per token count on a fresh context.
+
+        Returns:
+            Per token count: the output and every gradient, cloned, and the
+            host scratch used so far (None without host-backed scratch).
+        """
+        context = dist_moe.create_context(
+            group=dist.group.WORLD, config=config, device=self.device
+        )
+        results: dict[Any, Any] = {}
+        try:
+            buffer = context.activation_buffer
+            assert buffer is not None
+            self.assertEqual(buffer.die_layout is not None, config.die_placement)
+            if config.vmm is not None:
+                (region,) = get_active_regions(self.device.index).values()
+                locations = region.section_locations
+                self.assertEqual(locations.count(Location.HOST), 1)
+                if config.die_placement:
+                    self.assertIn(Location.DIE0, locations)
+                    self.assertIn(Location.DIE1, locations)
+            leaves = (self.x, self.scores, self.w13, self.w2)
+            for tokens in token_counts:
+                for leaf in leaves:
+                    leaf.grad = None
+                output = dist_moe.routed_experts(
+                    self.x[:tokens],
+                    self.ids[:tokens],
+                    self.scores[:tokens],
+                    self.w13,
+                    self.w2,
+                    context,
+                )
+                output.float().sum().backward()
+                results[tokens] = [
+                    output.detach().clone(),
+                    *(leaf.grad.clone() for leaf in leaves),
+                ]
+                results[("host", tokens)] = buffer.check_overflow().host_scratch_used
+        finally:
+            context.close()
+        self.assertEqual(get_active_regions(self.device.index), {})
+        return results
+
+    def _assert_same(self, placed: dict, ordinary: dict, tokens: int) -> None:
+        """Bitwise equality of the output and every gradient."""
+        for actual, expected in zip(placed[tokens], ordinary[tokens], strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_fitting_and_overflowing_calls_match_placement_off(self) -> None:
+        """With host scratch, both kinds of call give the numerics of placement off.
+
+        Device capacity is 1152 rows. The 512-token call (1024 rows) fits the
+        die pairs and must leave host memory untouched; the 2048-token call
+        (4096 rows) does not: planned as with placement off, it needs about
+        54 MiB of scratch against 26 MiB of die device scratch, so it must
+        spill into the host section. Outputs and every gradient are compared
+        bitwise with placement off, which uses the ordinary device-host-device
+        VMM buffer.
+        """
+        fit, full = self.num_tokens // 4, self.num_tokens
+        config = self._config(
+            device_scratch_capacity_factor=0.25,
+            vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=1.0),
+        )
+        placed = self._run(dataclasses.replace(config, die_placement=True), (fit, full))
+        ordinary = self._run(config, (fit, full))
+        for tokens in (fit, full):
+            self._assert_same(placed, ordinary, tokens)
+        self.assertEqual(placed[("host", fit)], 0)
+        self.assertGreater(placed[("host", full)], 0)
+        self.assertGreater(ordinary[("host", full)], 0)
+
+    def test_without_host_scratch_matches_placement_off(self) -> None:
+        """Without host scratch every call uses the die pairs, bitwise as placement off.
+
+        Pins the die path itself on a GPU with two dies: exact equality of the
+        output and every gradient for one full-capacity training call.
+        """
+        config = self._config(device_scratch_capacity_factor=1.0, vmm=None)
+        placed = self._run(
+            dataclasses.replace(config, die_placement=True), (self.num_tokens,)
+        )
+        ordinary = self._run(config, (self.num_tokens,))
+        self._assert_same(placed, ordinary, self.num_tokens)
