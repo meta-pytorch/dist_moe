@@ -47,6 +47,7 @@ from ._blockscaled_ops import (
     dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_dispatch_combine,
 )
 from ._blockscaled_weight import _interleave_w13_rows, BlockscaledWeightSpec
+from ._die_placement import die_aware as _die_aware
 from ._buffers import (
     _CommunicationBuffers,
     _initialize_fake_peer_scatter_output,
@@ -110,6 +111,22 @@ from .kernels.config import (
     DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF,
 )
 from .kernels.inference_config import _inference_routing_multiple
+
+# Under Config.die_placement the four staged training kernels below launch
+# die-aware on a die-placed activation buffer; on any other buffer they are
+# unchanged.
+dist_blockscaled_grouped_gemm_fprop_dispatch = _die_aware(
+    dist_blockscaled_grouped_gemm_fprop_dispatch
+)
+dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine = _die_aware(
+    dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine
+)
+dist_blockscaled_grouped_gemm_dgrad_dispatch = _die_aware(
+    dist_blockscaled_grouped_gemm_dgrad_dispatch
+)
+dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine = _die_aware(
+    dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine
+)
 
 if TYPE_CHECKING:
     from ._execution import (
@@ -1759,6 +1776,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                     inference_mode=inference_mode,
                     num_recv_tokens_per_rank_snapshot=num_recv_tokens_per_rank_snapshot,
                     scratch_only=not save_for_backward,
+                    num_tokens_per_local_expert=num_tokens_per_local_expert_E,
                 )
 
         if save_for_backward:
@@ -2198,6 +2216,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 forward_plan=forward_plan,
                 buffer_status=activation_buffer,
                 model_config=model_config,
+                num_tokens_per_local_expert=num_tokens_per_local_expert_E,
             )
 
         # 4. Keep recomputation in the captured graph and predicate its memory

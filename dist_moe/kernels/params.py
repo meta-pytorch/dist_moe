@@ -392,6 +392,10 @@ class CombineSwigluQuantParams(CuteParamsBase):
     COMBINE_SWIGLU_FWD_SCALE_COLS_PER_TILE: cutlass.Constexpr[int]
     COMBINE_SWIGLU_QUANT_FIRST_WARP: cutlass.Constexpr[int]
     COMBINE_SWIGLU_WORK_TILES_PER_FETCH: cutlass.Constexpr[int]
+    # Experimental die-aware scheduling (``locality.py``); 0 / () disable it.
+    LD_SPLIT_GROUP: cutlass.Constexpr[int]
+    LD_MIDDLE_SPLIT: cutlass.Constexpr[bool]
+    LD_SM_MASK: cutlass.Constexpr
     DISPATCH_QUANT_QDATA_ELEMS_PER_WORD: cutlass.Constexpr[int]
     SWAP_AB: cutlass.Constexpr[bool]
     THREADS_PER_WARP: cutlass.Constexpr[int]
