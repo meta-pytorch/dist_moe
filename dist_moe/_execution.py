@@ -279,6 +279,9 @@ class PreparedWeight:
     global_scale: torch.Tensor | None = None
     global_scale_inv: torch.Tensor | None = None
     _interleaved_fc13: bool = False
+    # Memory pool behind die-split operands (``die_split=True``), kept for as
+    # long as they are; None otherwise.
+    _die_pool: Any = dataclasses.field(default=None, repr=False, compare=False)
 
     def __init__(self) -> None:
         """Reject construction outside :func:`prepare_block_scaled_weight`.
@@ -301,6 +304,7 @@ class PreparedWeight:
         global_scale: torch.Tensor | None = None,
         global_scale_inv: torch.Tensor | None = None,
         interleaved_fc13: bool = False,
+        die_pool: Any = None,
     ) -> PreparedWeight:
         """Construct one validated prepared-weight owner.
 
@@ -317,6 +321,7 @@ class PreparedWeight:
             global_scale_inv: Optional reciprocal global scale.
             interleaved_fc13: Whether FPROP rows contain adjacent gate/up
                 groups for the inference-only fused SwiGLU kernels.
+            die_pool: Memory pool that owns die-split operand storage.
 
         Returns:
             Factory-owned prepared-weight state.
@@ -332,6 +337,7 @@ class PreparedWeight:
             ("global_scale", global_scale),
             ("global_scale_inv", global_scale_inv),
             ("_interleaved_fc13", interleaved_fc13),
+            ("_die_pool", die_pool),
         ):
             object.__setattr__(prepared, name, value)
         return prepared
@@ -379,6 +385,7 @@ class PreparedWeight:
             global_scale=self.global_scale,
             global_scale_inv=self.global_scale_inv,
             interleaved_fc13=self._interleaved_fc13,
+            die_pool=self._die_pool,
         )
 
 

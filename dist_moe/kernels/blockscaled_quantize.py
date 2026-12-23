@@ -4289,6 +4289,27 @@ def get_nvfp4_recip_lut(device: torch.device) -> torch.Tensor:
 # -----------------------------------------------------------------------------
 
 
+def _caller_output(
+    tensor: torch.Tensor,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    name: str,
+) -> torch.Tensor:
+    """View a caller-allocated quantization output with the kernel's shape.
+
+    Raises:
+        ValueError: If the tensor's dtype, device, layout or size differs.
+    """
+    if tensor.dtype != dtype or tensor.device != device or not tensor.is_contiguous():
+        raise ValueError(f"{name} output must be contiguous {dtype} on {device}")
+    if tensor.numel() != math.prod(shape):
+        raise ValueError(
+            f"{name} output has {tensor.numel()} elements; expected {math.prod(shape)}"
+        )
+    return tensor.view(shape)
+
+
 def _make_empty_quantized_qdata(
     shape: tuple[int, ...],
     *,
@@ -5468,9 +5489,24 @@ def quantize_block_scaled_axes(  # noqa: C901 -- host launch setup is format/mod
     gather_dtype: torch.dtype | None = None,
     local_rank: int = 0,
     world_size: int = 1,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ):
-    """Quantize x with column / row / 2D-tile scale reduction (CuTeDSL)."""
+    """Quantize x with column / row / 2D-tile scale reduction (CuTeDSL).
+
+    ``outputs`` optionally supplies the row qdata, row scales and column scales
+    of a 2D-tile MXFP8 quantization of a local tensor. The kernel writes into
+    them in place of new allocations, and the result views them. Each must be
+    contiguous, on x's device, of the output's dtype and element count.
+    """
     clamped, alpha, limit = canonical_swiglu_clamp(clamped, alpha, limit)
+    if outputs is not None and (
+        scale_reduction_id != SCALE_REDUCTION_TWO_D
+        or format_id not in _MXFP8_FORMAT_IDS
+        or producer_id != BLOCK_SCALED_PRODUCER_IDENTITY
+    ):
+        raise NotImplementedError(
+            "outputs supports 2D-tile MXFP8 quantization of a local tensor"
+        )
     is_zerocopy_gather = producer_id == BLOCK_SCALED_PRODUCER_ZEROCOPY_GATHER
     packed_swiglu_bwd_dxy = (
         producer_id == BLOCK_SCALED_PRODUCER_SWIGLU_BWD_DXY and producer_c is None
@@ -5630,17 +5666,34 @@ def quantize_block_scaled_axes(  # noqa: C901 -- host launch setup is format/mod
         device=x.device,
     )
     q0 = q0_kernel.t() if col_qdata_row_major else q0_kernel
-    q1 = _make_empty_quantized_qdata(
-        (n_rows, n_cols), format_id=format_id, device=x.device
-    )
+    if outputs is None:
+        q1 = _make_empty_quantized_qdata(
+            (n_rows, n_cols), format_id=format_id, device=x.device
+        )
+    else:
+        q1 = _caller_output(
+            outputs[0],
+            (n_rows, n_cols),
+            torch.float8_e4m3fn
+            if format_id == BLOCK_SCALED_FORMAT_MXFP8_E4M3
+            else torch.float8_e5m2,
+            x.device,
+            "row qdata",
+        )
     if is_blocked and grouped_shape is not None:
         s0_shape = (grouped_shape[0] * n_cols, grouped_shape[1] // sf_vec)
     else:
         s0_shape = (
             (n_cols, n_rows // sf_vec) if is_blocked else (n_rows // sf_vec, n_cols)
         )
-    s0 = torch.empty(s0_shape, dtype=sdtype, device=x.device)
-    s1 = torch.empty((n_rows, n_cols // sf_vec), dtype=sdtype, device=x.device)
+    if outputs is None:
+        s0 = torch.empty(s0_shape, dtype=sdtype, device=x.device)
+        s1 = torch.empty((n_rows, n_cols // sf_vec), dtype=sdtype, device=x.device)
+    else:
+        s0 = _caller_output(outputs[2], s0_shape, sdtype, x.device, "column scales")
+        s1 = _caller_output(
+            outputs[1], (n_rows, n_cols // sf_vec), sdtype, x.device, "row scales"
+        )
 
     row_col_kernel_mode = _select_row_col_kernel_mode(
         scale_reduction_id=scale_reduction_id,

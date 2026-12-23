@@ -123,6 +123,7 @@ from .grouped_gemm import (
     _FPROP,
     _WGRAD,
 )
+from .locality import get_ld_sm_mask, get_ld_split_group
 from .params import (
     _torch_dtype,
     BlockscaledPointerStrideArgs,
@@ -189,6 +190,8 @@ def _get_kernel(
     force_n_major: bool,
     num_n_clusters: int,
     world_size: int,
+    ld_split_group: int = 0,
+    ld_sm_mask: tuple = (),
 ) -> "BlockScaledGroupedGemmKernel":
     """Cached kernel lookup. The cfg is trusted to be format-final
     (FP4 paths must go through ``build_blockscaled_config(format=...)``)."""
@@ -199,6 +202,8 @@ def _get_kernel(
         force_n_major,
         num_n_clusters,
         world_size,
+        ld_split_group,
+        ld_sm_mask,
     )
     inst = _KERNEL_CACHE.get(key)
     if inst is None:
@@ -210,6 +215,9 @@ def _get_kernel(
             num_n_clusters=num_n_clusters,
             world_size=world_size,
         )
+        if ld_split_group:
+            inst.LD_SPLIT_GROUP = ld_split_group
+            inst.LD_SM_MASK = tuple(ld_sm_mask)
         _KERNEL_CACHE[key] = inst
     return inst
 
@@ -335,14 +343,16 @@ def _allocate_workspace(
     static_scheduler: bool = False,
     min_rows: int = 0,
     zero_in_prepare: bool = False,
+    num_counters: int = 1,
 ):
     """Persistent counter + per-CTA tensormap workspace (5 descriptors:
-    A, B, SFA, SFB, C — two more than the bf16 kernel)."""
+    A, B, SFA, SFB, C — two more than the bf16 kernel). Die-aware scheduling
+    uses one work counter per die (``num_counters=2``)."""
     grid_size = max(num_clusters * NUM_CTAS, min_rows)
     counter = (
-        torch.empty(1, dtype=torch.int32, device=device)
+        torch.empty(num_counters, dtype=torch.int32, device=device)
         if static_scheduler or zero_in_prepare
-        else torch.zeros(1, dtype=torch.int32, device=device)
+        else torch.zeros(num_counters, dtype=torch.int32, device=device)
     )
     tensormaps = torch.empty((grid_size, 5, 16), dtype=torch.int64, device=device)
     return counter, tensormaps
@@ -864,6 +874,17 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         G=problem.G,
     ):
         use_device_tensormaps = True
+    ld_split_group = get_ld_split_group()
+    ld_sm_mask = get_ld_sm_mask() if ld_split_group else ()
+    if ld_split_group:
+        # Experimental die-aware scheduling (see ``locality.py``): needs the
+        # dynamic tile scheduler and one work counter per die.
+        if not 0 < ld_split_group < problem.G:
+            raise ValueError(
+                f"ld_split_group={ld_split_group} must be in (0, G={problem.G})"
+            )
+        if cfg.get("STATIC_SCHEDULER", False):
+            cfg = dict(cfg, STATIC_SCHEDULER=False)
     num_clusters = max(1, num_sms // cfg["NUM_CTAS"])
 
     counter, tensormaps = _allocate_workspace(
@@ -873,6 +894,7 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         static_scheduler=bool(cfg.get("STATIC_SCHEDULER", False)),
         min_rows=problem.G if use_device_tensormaps else 0,
         zero_in_prepare=use_device_tensormaps,
+        num_counters=2 if ld_split_group else 1,
     )
 
     # Single-rank defaults; dist-MoE tile-coord branches compile-elide.
@@ -887,6 +909,8 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         force_n_major=force_n_major,
         num_n_clusters=num_n_clusters,
         world_size=world_size,
+        ld_split_group=ld_split_group,
+        ld_sm_mask=ld_sm_mask,
     )
 
     launch_tensors = _make_launch_tensor_bundle(
@@ -1000,6 +1024,8 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         use_activation_buffer,
         use_a_global_scale_inv,
         use_b_global_scale_inv,
+        ld_split_group,
+        ld_sm_mask,
     )
     _PROBLEM_NAMES = {
         _FPROP: "fprop",
