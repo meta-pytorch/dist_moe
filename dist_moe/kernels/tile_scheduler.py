@@ -46,7 +46,6 @@ from typing import List, Protocol, TYPE_CHECKING
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import (
     extract_mlir_values,
     Int32,
@@ -82,20 +81,6 @@ from .params import (
     MEGA_WORK_INFO_FIELDS,
     MegaWorkTileInfo,
 )
-
-_HAS_MAP_DSMEM_PTR = hasattr(cute.arch, "map_dsmem_ptr")
-
-
-def _map_remote_smem_ptr(smem_ptr, cta_rank_in_cluster):
-    """Map peer SMEM to the addrspace-3 pointer expected by arch.store."""
-    if cutlass.const_expr(_HAS_MAP_DSMEM_PTR):
-        dsmem_ptr = cute.arch.map_dsmem_ptr(smem_ptr, cta_rank_in_cluster)
-        return llvm.addrspacecast(
-            llvm.PointerType.get(cute.AddressSpace.smem),
-            dsmem_ptr.to_llvm_ptr(),
-        )
-    return cute.arch.mapa(smem_ptr, cta_rank_in_cluster=cta_rank_in_cluster)
-
 
 # Termination sentinel for tile_info. INT32_MAX - 1 leaves headroom for the
 # 2-CTA `tile_idx + cluster_cta_rank` read.
@@ -1448,6 +1433,19 @@ def _producer_fetch_tile_idx(
     NUM_CTAS: cutlass.Constexpr[int],
     NUM_CTA_SYNC_BARS: cutlass.Constexpr[int],
 ):
+    """Fetch the next dynamic tile index and share it with the peer CTA.
+
+    CTA rank 0 takes the index from the global tile counter. In a 2-CTA cluster
+    it forwards the index with ``st.async`` into rank 1's shared memory; the
+    store completes 4 transaction bytes on rank 1's barrier, which rank 1 arms
+    with ``expect_tx`` before waiting. Rank 1 then acknowledges so rank 0 can
+    reuse the slot. A generic remote store would need a cluster-scope release
+    (proxy fence or release arrive) on rank 0's producer, and that release
+    waits for the SM's in-flight epilogue stores: several microseconds per
+    tile while peer-scatter epilogues drain over the fabric. The transaction
+    count may briefly go negative when the store lands before ``expect_tx``;
+    the phase still completes only after rank 1 arrives.
+    """
     bar_idx = Int32(0)
     bar_phase = Int32(0)
     if cutlass.const_expr(NUM_CTAS == 2):
@@ -1463,20 +1461,18 @@ def _producer_fetch_tile_idx(
             )
             cute.arch.store(tile_id_smem_ptr + tile_buf, tile_idx_local, ss="cta")
             if cutlass.const_expr(NUM_CTAS == 2):
-                remote_ptr = _map_remote_smem_ptr(
+                cute.arch.store_async_dsmem(
                     tile_id_smem_ptr + tile_buf,
-                    cta_rank_in_cluster=1,
-                )
-                cute.arch.store(remote_ptr, tile_idx_local, ss="cluster")
-                cute.arch.fence_proxy(kind="async.shared", space="cluster")
-                cute.arch.mbarrier_arrive(
+                    tile_idx_local,
                     tile_cta_bar_ptr + bar_idx,
-                    peer_cta_rank_in_cluster=1,
+                    peer_cta_rank=1,
                 )
         if cutlass.const_expr(NUM_CTAS == 2):
             cute.arch.mbarrier_wait(tile_cta_bar_ptr + bar_idx, bar_phase)
     else:
         if cutlass.const_expr(NUM_CTAS == 2):
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_arrive_and_expect_tx(tile_cta_bar_ptr + bar_idx, 4)
             cute.arch.mbarrier_wait(tile_cta_bar_ptr + bar_idx, bar_phase)
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(

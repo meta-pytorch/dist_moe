@@ -10,6 +10,7 @@ import dataclasses
 import datetime
 import tempfile
 import threading
+import time
 import types
 import unittest
 import weakref
@@ -17,6 +18,9 @@ from functools import partial, wraps
 from typing import Any, Callable, get_args, Literal
 from unittest import mock
 
+import cutlass
+import cutlass.cute as cute
+import cutlass.utils as cutlass_utils
 import dist_moe
 import dist_moe._blockscaled as blockscaled_impl
 import dist_moe._buffers as buffers_impl
@@ -28,6 +32,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import torch.testing._internal.distributed.fake_pg  # noqa: F401
+from cutlass.cute.runtime import from_dlpack
 from dist_moe._activation_buffer import (
     ActivationBuffer,
     BlockscaledStorageConfig,
@@ -75,6 +80,7 @@ from dist_moe.kernels import (
     inference_config as inference_config_impl,
     mega_blockscaled_grouped_gemm as mega_impl,
 )
+from dist_moe.kernels.tile_scheduler import _producer_fetch_tile_idx
 from dist_moe.kernels.triton import swiglu as swiglu_impl
 from dist_moe.kernels.triton.broadcast_n_reduction import scale_and_sum
 from torch._higher_order_ops.effects import has_effects
@@ -2160,6 +2166,122 @@ class DistMoeBufferTest(unittest.TestCase):
             buffer.select_activation_slot(0, 4)
 
 
+def _fetch_tile_indices(
+    num_clusters: int, num_fetches: int, store_first: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the 2-CTA dynamic tile fetch with a fixed, observed arrival order.
+
+    Both CTAs of a cluster meet at a cluster barrier before every fetch. Rank 1
+    then reads its tile-index slot, which holds -1 until rank 0's ``st.async``
+    lands, and records the value just before it arms its barrier with
+    ``expect_tx``. With ``store_first``, rank 1 polls until the store has
+    landed, so ``complete_tx`` precedes ``expect_tx``. Otherwise rank 1 reads
+    once and sees -1 a few instructions before it arms, while rank 0 still has
+    to take the index from the global counter; that latency gap, not a
+    causal edge, puts ``expect_tx`` first, and the probe confirms it per fetch.
+
+    Args:
+        num_clusters: Number of 2-CTA clusters sharing one tile counter.
+        num_fetches: Fetches per cluster.
+        store_first: Whether rank 1 waits for the handoff before arming.
+
+    Returns:
+        ``(tiles, probes)``: ``(2 * num_clusters, num_fetches)`` int32 tile
+        indices, one row per CTA, and ``(num_clusters, num_fetches)`` int32
+        slot values rank 1 read before arming (-1: the store had not landed).
+    """
+    num_bars, num_buffers, timeout_s = 2, 2, 60.0
+    # Store-first polls until the store lands (bounded); expect-first reads once.
+    num_polls = 1 << 20 if store_first else 1
+
+    @cute.struct
+    class SharedStorage:
+        bars: cute.struct.MemRange[cutlass.Int64, num_bars]
+        tile_ids: cute.struct.MemRange[cutlass.Int32, num_buffers]
+
+    @cute.kernel
+    def kernel(counter: cute.Tensor, tiles: cute.Tensor, probes: cute.Tensor):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        storage = cutlass_utils.SmemAllocator().allocate(SharedStorage)
+        bars = storage.bars.data_ptr()
+        tile_ids = storage.tile_ids.data_ptr()
+        with cute.arch.elect_one():
+            for i in cutlass.range_constexpr(num_bars):
+                cute.arch.mbarrier_init(bars + i, 1)
+            for i in cutlass.range_constexpr(num_buffers):
+                cute.arch.store(tile_ids + i, cutlass.Int32(-1), ss="cta")
+        cute.arch.mbarrier_init_fence()
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        for k in cutlass.range(num_fetches):
+            slot = tile_ids + k % num_buffers
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if rank == 1 and tidx == 0:
+                # The read races with the weak st.async on purpose (both are in
+                # the generic proxy). It only observes arrival order; the
+                # fetched index still comes through the mbarrier. The poll is
+                # bounded so a lost store hangs only in the fetch's own wait.
+                probe, polls = cutlass.Int32(-1), cutlass.Int32(0)
+                while probe == -1 and polls < num_polls:
+                    probe = cute.arch.load(
+                        slot, cutlass.Int32, sem="relaxed", scope="cluster", ss="cta"
+                    )
+                    polls += 1
+                probes[bidx // 2, k] = probe
+            tile_idx = _producer_fetch_tile_idx(
+                counter.iterator,
+                rank,
+                bars,
+                tile_ids,
+                k % num_buffers,
+                k,
+                2,
+                NUM_CTA_SYNC_BARS=num_bars,
+            )
+            if tidx == 0:
+                tiles[bidx, k] = tile_idx
+                if rank == 1:
+                    # Rank 0 rewrites this slot only after rank 1's next
+                    # acknowledgement (the protocol's own slot-reuse order),
+                    # so the reset cannot race that store.
+                    cute.arch.store(slot, cutlass.Int32(-1), ss="cta")
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+
+    @cute.jit
+    def launch(counter: cute.Tensor, tiles: cute.Tensor, probes: cute.Tensor):
+        kernel(counter, tiles, probes).launch(
+            grid=(2 * num_clusters, 1, 1), block=(32, 1, 1), cluster=(2, 1, 1)
+        )
+
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    tiles = torch.full(
+        (2 * num_clusters, num_fetches), -1, dtype=torch.int32, device="cuda"
+    )
+    # -2 marks a probe the kernel never wrote.
+    probes = torch.full(
+        (num_clusters, num_fetches), -2, dtype=torch.int32, device="cuda"
+    )
+    launch(from_dlpack(counter), from_dlpack(tiles), from_dlpack(probes))
+    # A lost handoff spins in mbarrier_wait forever. Poll an event on the
+    # default stream (where the CuTe launch runs) so the test fails instead.
+    done = torch.cuda.Event()
+    done.record()
+    deadline = time.monotonic() + timeout_s
+    while not done.query():
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                f"tile fetch kernel still running after {timeout_s} s: the "
+                "handoff hung (the kernel cannot be cancelled; the process "
+                "must exit)"
+            )
+        time.sleep(0.001)
+    return tiles.cpu(), probes.cpu()
+
+
 @pytest.mark.gpus_needed_1
 @pytest.mark.gb10x
 @unittest.skipUnless(_is_blackwell(), "Blackwell CUDA device required")
@@ -2210,6 +2332,43 @@ class DistMoeKernelTest(unittest.TestCase):
             with self.subTest(num_tokens=num_tokens, top_k=top_k):
                 self.assertTrue(torch.isfinite(outputs[0]).all())
                 torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+
+    def test_cluster_tile_fetch_handoff_orders_either_cta_first(self) -> None:
+        """Both CTAs of a cluster see the same tile sequence in either arrival order.
+
+        Path: ``_producer_fetch_tile_idx`` on 16 two-CTA clusters, 64 fetches
+        each. Rank 0 forwards the index with ``st.async`` (``complete_tx`` on
+        rank 1's barrier) and rank 1 arms the barrier with ``expect_tx``. The
+        store-first case leaves a negative transaction count until rank 1
+        arms. Assertions (exact): rank 1's pre-arm probe shows the order was
+        the intended one on every fetch (the landed index, or -1), the two rows
+        of every cluster are equal, and the clusters together take every
+        counter value exactly once. A lost or reordered handoff hangs (bounded
+        by the helper) or desynchronizes the rows; the Mega and staged GEMM
+        tests reach this protocol only in whatever order the schedule
+        produces.
+        """
+        num_clusters, num_fetches = 16, 64
+        for store_first in (True, False):
+            with self.subTest(store_first=store_first):
+                tiles, probes = _fetch_tile_indices(
+                    num_clusters, num_fetches, store_first
+                )
+                expected_probes = (
+                    tiles[1::2] if store_first else torch.full_like(probes, -1)
+                )
+                torch.testing.assert_close(
+                    probes,
+                    expected_probes,
+                    rtol=0,
+                    atol=0,
+                    msg=lambda m: f"arrival order not as intended: {m}",
+                )
+                torch.testing.assert_close(tiles[1::2], tiles[0::2], rtol=0, atol=0)
+                self.assertEqual(
+                    sorted(tiles[0::2].flatten().tolist()),
+                    list(range(num_clusters * num_fetches)),
+                )
 
     def _run_fake_residual_chain(
         self,
