@@ -14,6 +14,7 @@ cutlass-free geometry layer; this module owns the config policy that needs
 ``BlockScaledFormatSpec`` (and therefore cutlass).
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import cutlass
@@ -23,12 +24,14 @@ from . import sm103_blockscaled_helpers as sm103
 from .config import (
     _FPROP,
     _WGRAD,
+    BLACKWELL_DYNAMIC_SMEM_BUDGET_BYTES,
     BLOCKSCALED_GROUPED_GEMM_M_ALIGNMENT,
     DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF,
     derive_blockscaled_grouped_gemm_config,
     derive_blockscaled_inference_geometry,
     EPILOGUE_SUBTILE_AUTO,
     initialize_blockscaled_inference_pipeline,
+    SMEM_LAUNCH_SAFETY_MARGIN_BYTES,
     STATIC_FPROP_SCHEDULER_SHAPES,
 )
 from .params import (
@@ -824,6 +827,52 @@ def _pick_literal_config(
     return _require_config_compatible(
         _copy_config(candidates[0]), m_multiple_of=m_multiple_of, N=N, G=G
     )
+
+
+def sm107_blockscaled_config(
+    config: dict,
+    format: BlockScaledFormatSpec,
+    capability: tuple[int, int],
+    *,
+    staged_two_m_atoms: bool = False,
+) -> dict:
+    """Select wide-K MMA and optionally pair M atoms for staged MXFP8."""
+    if (
+        capability != (10, 7)
+        or format not in (NVFP4, MXFP8_E4M3)
+        or config["NUM_MMAS"] != 1
+        or config["BLOCK_SIZE_M"] != 128 * config["NUM_CTAS"]
+        or config["BLOCK_SIZE_N"] not in (128, 256)
+        or config["BLOCK_SIZE_K"] != (256 if format is NVFP4 else 128)
+        or config.get("COMPACT_DECODE_ROWS")
+        or config.get("USE_SM103_ULTRA")
+    ):
+        return config
+    cfg = dict(
+        config,
+        USE_SM107=True,
+        MMA_ATOM_N=config["BLOCK_SIZE_N"],
+        OVERLAPPING_ACCUM=False,
+    )
+    if (
+        staged_two_m_atoms
+        and format is MXFP8_E4M3
+        and cfg["NUM_CTAS"] == 2
+        and cfg["BLOCK_SIZE_N"] == 256
+        and cfg["SWAP_AB"]
+    ):
+        cfg.update(BLOCK_SIZE_M=512, NUM_MMAS=2, NUM_TMEM_BUFFERS=1, NUM_C_STAGES=1)
+    return cfg
+
+
+def sm107_prefill_stages(config: dict, estimate_bytes: Callable, **kwargs) -> dict:
+    """Select the deepest prefill pipeline that fits the Blackwell CTA budget."""
+    budget = BLACKWELL_DYNAMIC_SMEM_BUDGET_BYTES - SMEM_LAUNCH_SAFETY_MARGIN_BYTES
+    for stages in range(max(8, config["NUM_SMEM_BUFFERS"]), 1, -1):
+        candidate = dict(config, NUM_SMEM_BUFFERS=stages)
+        if estimate_bytes(candidate, **kwargs) <= budget:
+            return candidate
+    raise ValueError("no SM 10.7 prefill pipeline fits the shared-memory budget")
 
 
 def auto_blockscaled_config(

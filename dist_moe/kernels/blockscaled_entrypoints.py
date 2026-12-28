@@ -149,6 +149,7 @@ def kernel(  # noqa: C901
             self.num_tmem_alloc_cols,
             tmem_holding_buf,
             is_two_cta=(self.NUM_CTAS == 2),
+            arch=self.tmem_arch,
         )
 
     split_sizes = stage_expert_metadata(
@@ -641,6 +642,7 @@ def kernel(  # noqa: C901
                 tmem_ptr,
                 self.num_tmem_alloc_cols,
                 is_two_cta=(self.NUM_CTAS == 2),
+                arch=self.tmem_arch,
             )
 
     if cutlass.const_expr(self.NUM_CTAS == 2):
