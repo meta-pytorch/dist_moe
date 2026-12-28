@@ -419,11 +419,20 @@ The three capacity controls have different meanings:
 | `device_scratch_capacity_factor` | Temporary scratch for one active layer in device memory | Hard without VMM | Execution reports overflow, or uses host-backed scratch when configured |
 | `VmmConfig.total_scratch_capacity_factor` | Device plus host-backed scratch for one active layer | Hard | Execution reports overflow |
 
-Leave both activation-slot controls unset to retain only mandatory layer inputs
-and recompute all eligible intermediates. Set
+Leave both activation-slot controls unset to select the minimum capacity for
+the declared maximum T. This is a storage budget, not a forced-recompute flag;
+smaller invocations may have spare space for optional state. Set
 `activation_slot_capacity_factor=1.0` to retain all eligible state when the
 slot's aggregate routing matches balanced routing. Expert users may instead
 set an exact `activation_slot_bytes`; the two controls are mutually exclusive.
+
+Slots need not have identical capacities. Pass a tuple such as
+`max_moe_layers_per_activation_slot=(1, 4, 1)` with `num_activation_slots=3`.
+The minimum or balanced-factor policy sizes each physical slot for its own
+layer limit while retaining one shared scratch frame. An integer
+`activation_slot_bytes` still requests the same budget for every slot;
+a tuple supplies distinct exact byte requests. Alignment is resolved internally.
+The [memory-planning example](examples/memory_planning.py) prints both layouts.
 
 An activation-slot overflow is safe and selects dynamic recomputation. A total
 scratch overflow is fatal: the first routing kernel that knows the final local
@@ -748,6 +757,9 @@ context.select_activation_slot(
 The context saves the selected device scalar for backward. See
 [pipeline activation slots](docs/pipeline_activation_slots.md) for microbatch
 and stage-microbatch coloring.
+For unequal stage depths, configure per-slot layer limits once from the static
+assignment. Every owner assigned to a physical slot must fit that slot's limit.
+Dist-MoE consumes the layout; it does not inspect or recolor the schedule.
 
 ### VMM host-backed scratch
 

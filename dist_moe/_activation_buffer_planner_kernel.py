@@ -94,6 +94,32 @@ def _tl_align(size):
 
 
 @triton.jit
+def _tl_slot_extent(
+    slot_id,
+    initial_buffer_offsets_ptr,
+    num_activation_slots: tl.constexpr,
+    uniform_slot_bytes: tl.constexpr,
+    activation_prefix_bytes: tl.constexpr,
+):
+    """Return one immutable slot end and capacity, never a live cursor.
+
+    The reset snapshot's terminal entry is scratch end. The last slot ends
+    at the activation prefix instead. Uniform layouts retain constexpr math.
+    """
+    if uniform_slot_bytes is not None:
+        return (
+            tl.cast((slot_id + 1) * uniform_slot_bytes, tl.int64),
+            tl.cast(uniform_slot_bytes, tl.int64),
+        )
+    start = tl.load(initial_buffer_offsets_ptr + slot_id)
+    next_start = tl.load(initial_buffer_offsets_ptr + slot_id + 1)
+    end = tl.where(
+        slot_id + 1 < num_activation_slots, next_start, activation_prefix_bytes
+    )
+    return end, end - start
+
+
+@triton.jit
 def _tl_row_quant_sizes(
     rows,
     dim: tl.constexpr,
@@ -317,6 +343,9 @@ def _triton_get_blockscaled_forward_plan(
     capacity_rows: tl.constexpr,
     microbatch_id_ptr,
     activation_slot_bytes: tl.constexpr,
+    initial_buffer_offsets_ptr,
+    activation_prefix_bytes: tl.constexpr,
+    remaining_input_bytes: tl.constexpr,
     num_activation_slots: tl.constexpr,
     moe_layer_id_ptr,
     num_moe_layers: tl.constexpr,
@@ -433,9 +462,7 @@ def _triton_get_blockscaled_forward_plan(
     h2_col_offset = zero
     h2_staging_offset = zero
     scratch_base = (
-        zero
-        if inference_mode
-        else tl.cast(num_activation_slots * activation_slot_bytes, tl.int64)
+        zero if inference_mode else tl.cast(activation_prefix_bytes, tl.int64)
     )
     if inference_mode or scratch_only:
         # A forward-only call consumes row bundles and dense h1 from scratch;
@@ -461,7 +488,13 @@ def _triton_get_blockscaled_forward_plan(
     else:
         microbatch_id = (tl.load(microbatch_id_ptr) % num_activation_slots).to(tl.int64)
         free_start = tl.load(buffer_offsets_ptr + microbatch_id)
-        slot_end = tl.cast((microbatch_id + 1) * activation_slot_bytes, tl.int64)
+        slot_end, slot_capacity = _tl_slot_extent(
+            microbatch_id,
+            initial_buffer_offsets_ptr,
+            num_activation_slots,
+            activation_slot_bytes,
+            activation_prefix_bytes,
+        )
         saved_offset = microbatch_id * EP
         saved_bytes = tl.load(
             saved_activation_bytes_per_rank_ptr + saved_offset + rank_offsets
@@ -502,7 +535,9 @@ def _triton_get_blockscaled_forward_plan(
         num_layers_after = (num_moe_layers - 1) - moe_layer_id
         worst_case_usage = tl.max(saved_bytes + no_recompute_alloc_per_rank, axis=0)
         need_recompute = (
-            worst_case_usage + num_layers_after * x_mem_size > activation_slot_bytes
+            worst_case_usage
+            + num_layers_after * tl.cast(remaining_input_bytes, tl.int64)
+            > slot_capacity
         )
 
         if need_recompute and native_backward:
@@ -679,6 +714,8 @@ def _triton_get_blockscaled_backward_plan(
     capacity_rows: tl.constexpr,
     microbatch_id_ptr,
     activation_slot_bytes: tl.constexpr,
+    initial_buffer_offsets_ptr,
+    activation_prefix_bytes: tl.constexpr,
     num_activation_slots: tl.constexpr,
     moe_layer_id_ptr,
     mega: tl.constexpr,
@@ -720,7 +757,13 @@ def _triton_get_blockscaled_backward_plan(
     microbatch_id = (tl.load(microbatch_id_ptr) % num_activation_slots).to(tl.int64)
     scratch_end = tl.load(buffer_offsets_ptr + num_activation_slots)
     free_start = tl.load(buffer_offsets_ptr + microbatch_id)
-    slot_end = tl.cast((microbatch_id + 1) * activation_slot_bytes, tl.int64)
+    slot_end, _ = _tl_slot_extent(
+        microbatch_id,
+        initial_buffer_offsets_ptr,
+        num_activation_slots,
+        activation_slot_bytes,
+        activation_prefix_bytes,
+    )
 
     x_row_q_size, x_row_scale_size = _tl_row_quant_sizes(
         rows,
@@ -868,7 +911,7 @@ def _triton_get_blockscaled_backward_plan(
         dxy_col_offset = cursor - dxy_col_q_size - dxy_col_scale_size
         scratch_bottom = dxy_col_offset
 
-    scratch_base = tl.cast(num_activation_slots * activation_slot_bytes, tl.int64)
+    scratch_base = tl.cast(activation_prefix_bytes, tl.int64)
     tl.device_assert(
         scratch_bottom >= scratch_base,
         "OOM: scratch overflow into activation slots",
@@ -1088,6 +1131,9 @@ def _triton_get_forward_plan(
     intermediate_dim: tl.constexpr,
     microbatch_id_ptr,
     activation_slot_bytes: tl.constexpr,
+    initial_buffer_offsets_ptr,
+    activation_prefix_bytes: tl.constexpr,
+    remaining_input_bytes: tl.constexpr,
     buffer_size: tl.constexpr,
     num_activation_slots: tl.constexpr,
     moe_layer_id_ptr,  # [N] int64 - IN-PLACE updated
@@ -1099,7 +1145,7 @@ def _triton_get_forward_plan(
 
     The buffer is partitioned into N activation slots + scratch.
     - free_start is loaded from buffer_offsets[microbatch_id]
-    - slot_end is (microbatch_id + 1) * activation_slot_bytes
+    - slot_end/capacity come from immutable starts, or uniform constexpr math
     - scratch allocations come from buffer_offsets[N] backward
     - saved_activation_bytes indexed at microbatch_id * EP
 
@@ -1159,7 +1205,13 @@ def _triton_get_forward_plan(
         # Load the selected activation slot's current offset.
         free_start = tl.load(buffer_offsets_ptr + microbatch_id)
         # Slot end: boundary for the selected activation slot.
-        slot_end = tl.cast((microbatch_id + 1) * activation_slot_bytes, tl.int64)
+        slot_end, slot_capacity = _tl_slot_extent(
+            microbatch_id,
+            initial_buffer_offsets_ptr,
+            num_activation_slots,
+            activation_slot_bytes,
+            activation_prefix_bytes,
+        )
 
         # Load all ranks as vectors, offset by microbatch_id * EP.
         offsets = tl.arange(0, EP)
@@ -1196,7 +1248,9 @@ def _triton_get_forward_plan(
         # plus minimum space needed for remaining layers exceeds slot capacity.
         worst_case_usage = tl.max(saved_bytes + no_recompute_alloc_per_rank, axis=0)
         need_recompute = (
-            worst_case_usage + num_layers_after * x_mem_size > activation_slot_bytes
+            worst_case_usage
+            + num_layers_after * tl.cast(remaining_input_bytes, tl.int64)
+            > slot_capacity
         )
 
         if need_recompute:
@@ -1235,7 +1289,7 @@ def _triton_get_forward_plan(
 
     scratch_bottom = tl.where(need_recompute, x_gathered_offset, h2_offset)
     # Also 0 for an inference-layout buffer, where activation_slot_bytes is 0.
-    scratch_base = tl.cast(num_activation_slots * activation_slot_bytes, tl.int64)
+    scratch_base = tl.cast(activation_prefix_bytes, tl.int64)
     tl.device_assert(
         scratch_bottom >= scratch_base,
         "OOM: scratch overflow into activation slots",
@@ -1301,6 +1355,8 @@ def _triton_get_backward_plan(
     intermediate_dim: tl.constexpr,
     microbatch_id_ptr,
     activation_slot_bytes: tl.constexpr,
+    initial_buffer_offsets_ptr,
+    activation_prefix_bytes: tl.constexpr,
     buffer_size: tl.constexpr,
     num_activation_slots: tl.constexpr,
     moe_layer_id_ptr,  # [N] int64 - IN-PLACE updated
@@ -1324,7 +1380,13 @@ def _triton_get_backward_plan(
     # Load the selected activation slot's current offset.
     free_start = tl.load(buffer_offsets_ptr + microbatch_id)
     # Slot end: boundary for the selected activation slot.
-    slot_end = tl.cast((microbatch_id + 1) * activation_slot_bytes, tl.int64)
+    slot_end, _ = _tl_slot_extent(
+        microbatch_id,
+        initial_buffer_offsets_ptr,
+        num_activation_slots,
+        activation_slot_bytes,
+        activation_prefix_bytes,
+    )
     # Scratch end is the last element of buffer_offsets
     scratch_end = tl.load(buffer_offsets_ptr + num_activation_slots)
 
@@ -1415,16 +1477,13 @@ def _triton_get_backward_plan(
 
     # Assert scratch allocations don't overflow into activation slots
     tl.device_assert(
-        scratch_bottom
-        >= tl.cast(num_activation_slots * activation_slot_bytes, tl.int64),
+        scratch_bottom >= tl.cast(activation_prefix_bytes, tl.int64),
         "OOM: scratch overflow into activation slots",
     )
 
     # Per-slot peak free-space tracking: same logic as the forward kernel.
     slot_free = slot_end - free_start
-    scratch_free = scratch_bottom - tl.cast(
-        num_activation_slots * activation_slot_bytes, tl.int64
-    )
+    scratch_free = scratch_bottom - tl.cast(activation_prefix_bytes, tl.int64)
 
     # Update peak for this microbatch's activation slot
     current_slot_peak = tl.load(peak_min_free_space_ptr + microbatch_id)

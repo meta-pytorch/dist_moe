@@ -26,6 +26,7 @@ import torch.distributed as dist
 from torch.profiler import record_function
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
+from ._activation_slots import _slot_values
 from ._buffers import (
     _CommunicationBuffers,
     _initialize_fake_peer_scatter_output,
@@ -352,18 +353,20 @@ class Config:
         intermediate_dim: Per-expert SwiGLU intermediate dimension.
         top_k: Number of experts selected per input token.
         num_experts: Total number of experts across the expert-parallel group.
-        max_moe_layers_per_activation_slot: Maximum local MoE-layer depth that
-            shares one selected activation slot. Use all local MoE layers for
-            microbatch slots or the largest local-stage depth for
-            stage-microbatch slots.
+        max_moe_layers_per_activation_slot: Maximum local MoE-layer depth per
+            activation slot. An integer applies to every slot; a tuple declares
+            one positive depth per physical slot. The selected owner's actual
+            depth may be smaller than that slot's limit. Inference requires an
+            integer and rejects tuples, including single-entry tuples.
         device_scratch_capacity_factor: Maximum routing imbalance that should fit
             entirely in device-resident scratch. A value of 1.0 represents a
             balanced ``num_tokens * top_k`` receive count. Values above the
             expert-parallel size are topology-equivalent and are capped with a
             warning during planning.
         activation_slot_bytes: Requested saved-forward-state bytes per activation
-            slot, excluding shared scratch. The planner resolves its private
-            alignment internally. ``None`` selects either the capacity-factor
+            slot, excluding shared scratch. An integer applies to every slot;
+            a tuple supplies one exact request per slot. The planner resolves
+            its private alignment internally. ``None`` selects either the capacity-factor
             policy or, when that is also absent, the minimum all-recompute size.
         activation_slot_capacity_factor: Optional saved-state capacity relative
             to balanced routing. The factor scales only the optional bytes above
@@ -411,9 +414,9 @@ class Config:
     intermediate_dim: int
     top_k: int
     num_experts: int
-    max_moe_layers_per_activation_slot: int
+    max_moe_layers_per_activation_slot: int | tuple[int, ...]
     device_scratch_capacity_factor: float = 1.0
-    activation_slot_bytes: int | None = None
+    activation_slot_bytes: int | tuple[int, ...] | None = None
     activation_slot_capacity_factor: float | None = None
     num_activation_slots: int = 1
     vmm: VmmConfig | None = None
@@ -433,7 +436,8 @@ class Config:
 
         Raises:
             ValueError: If a numeric configuration value is invalid.
-            TypeError: If non-``None`` ``wgrad_dtype`` is not BF16 or FP32.
+            TypeError: If slot depths/bytes have invalid types, or a non-``None``
+                ``wgrad_dtype`` is not BF16 or FP32.
         """
         if (
             min(
@@ -454,15 +458,34 @@ class Config:
             raise ValueError("num_experts must be positive")
         if self.top_k > self.num_experts:
             raise ValueError("top_k cannot exceed num_experts")
-        if self.max_moe_layers_per_activation_slot <= 0:
-            raise ValueError("max_moe_layers_per_activation_slot must be positive")
+        if self.inference and isinstance(
+            self.max_moe_layers_per_activation_slot, tuple
+        ):
+            raise ValueError(
+                "inference does not retain saved activations; slot depths must be scalar"
+            )
+        slot_count = self.num_activation_slots if not self.inference else 1
+        if not self.inference and slot_count <= 0:
+            raise ValueError("training requires at least one activation slot")
+        if not isinstance(
+            self.max_moe_layers_per_activation_slot, tuple
+        ) and not isinstance(self.activation_slot_bytes, tuple):
+            # Scalars broadcast to every slot, so validating one representative
+            # keeps configuration checks constant-space.
+            slot_count = 1
+        _slot_values(
+            self.max_moe_layers_per_activation_slot,
+            slot_count,
+            "max_moe_layers_per_activation_slot",
+            minimum=1,
+        )
         if self.activation_slot_bytes is not None:
-            if isinstance(self.activation_slot_bytes, bool) or not isinstance(
-                self.activation_slot_bytes, int
-            ):
-                raise TypeError("activation_slot_bytes must be an integer")
-            if self.activation_slot_bytes < 0:
-                raise ValueError("activation_slot_bytes cannot be negative")
+            _slot_values(
+                self.activation_slot_bytes,
+                slot_count,
+                "activation_slot_bytes",
+                minimum=0,
+            )
         if self.activation_slot_capacity_factor is not None:
             if isinstance(self.activation_slot_capacity_factor, bool) or not isinstance(
                 self.activation_slot_capacity_factor, (int, float)
@@ -483,8 +506,6 @@ class Config:
                 "activation_slot_bytes and activation_slot_capacity_factor "
                 "are mutually exclusive"
             )
-        if not self.inference and self.num_activation_slots <= 0:
-            raise ValueError("training requires at least one activation slot")
         if self.inference and self.num_activation_slots < 0:
             raise ValueError("num_activation_slots cannot be negative")
         if self.inference and (
@@ -557,9 +578,10 @@ class Config:
 class MemoryPlan:
     """Resolved device and host allocation sizes for distributed MoE.
 
-    All fields are byte counts except the routing row counts and imbalance
-    factors. The plan is immutable so allocation and prefetch consume exactly
-    the same layout.
+    Per-slot byte fields are integers for scalar configuration and tuples when
+    either depth or byte configuration is a tuple. Totals and scratch sizes
+    are always integers. The plan is immutable so allocation and prefetch
+    consume exactly the same layout.
 
     Args:
         balanced_recv_rows: Balanced number of routed rows received per rank.
@@ -607,10 +629,10 @@ class MemoryPlan:
     saved_input_bytes_per_layer: int
     device_scratch_bytes: int
     host_scratch_bytes: int
-    minimum_activation_slot_bytes: int
-    balanced_full_save_activation_slot_bytes: int
-    maximum_useful_activation_slot_bytes: int
-    activation_slot_bytes: int
+    minimum_activation_slot_bytes: int | tuple[int, ...]
+    balanced_full_save_activation_slot_bytes: int | tuple[int, ...]
+    maximum_useful_activation_slot_bytes: int | tuple[int, ...]
+    activation_slot_bytes: int | tuple[int, ...]
     activation_slot_capacity_factor: float | None
     total_activation_bytes: int
     total_device_buffer_bytes: int
@@ -640,6 +662,17 @@ class MemoryPlan:
             Multi-line description of routing capacity and memory placement.
         """
         gib = 1024**3
+        capacities, minima, balanced, useful = (
+            _slot_values(
+                value, self.num_activation_slots, "MemoryPlan slot bytes", minimum=0
+            )
+            for value in (
+                self.activation_slot_bytes,
+                self.minimum_activation_slot_bytes,
+                self.balanced_full_save_activation_slot_bytes,
+                self.maximum_useful_activation_slot_bytes,
+            )
+        )
 
         def _size(num_bytes: int) -> str:
             """Format a byte count for memory-plan diagnostics.
@@ -665,20 +698,30 @@ class MemoryPlan:
                 policy = "minimum all-recompute"
             else:
                 policy = "exact per-slot bytes"
-            device_prefix = (
-                f"  activation slots: {self.num_activation_slots} x "
-                f"{_size(self.activation_slot_bytes)} = "
-                f"{_size(self.total_activation_bytes)} ({policy})"
-            )
-            if self.activation_slot_bytes == self.minimum_activation_slot_bytes:
-                recompute = "all layers recompute at the minimum budget"
-            elif (
-                self.activation_slot_bytes >= self.maximum_useful_activation_slot_bytes
+            if isinstance(self.activation_slot_bytes, tuple):
+                device_prefix = (
+                    f"  activation slots: {self.num_activation_slots} per-slot budgets, "
+                    f"total {_size(self.total_activation_bytes)} ({policy})"
+                )
+            else:
+                device_prefix = (
+                    f"  activation slots: {self.num_activation_slots} x "
+                    f"{_size(self.activation_slot_bytes)} = "
+                    f"{_size(self.total_activation_bytes)} ({policy})"
+                )
+            if capacities == minima:
+                recompute = (
+                    "minimum budget reserves only mandatory layer inputs; "
+                    "saving more state depends on actual routing"
+                )
+            elif all(
+                capacity >= maximum
+                for capacity, maximum in zip(capacities, useful, strict=True)
             ):
                 recompute = "all executable routing fits without recompute"
-            elif (
-                self.activation_slot_bytes
-                >= self.balanced_full_save_activation_slot_bytes
+            elif all(
+                capacity >= full
+                for capacity, full in zip(capacities, balanced, strict=True)
             ):
                 recompute = (
                     "balanced routing fits without recompute; larger saved-state "
@@ -701,13 +744,28 @@ class MemoryPlan:
             f"  device scratch: {_size(self.device_scratch_bytes)}",
             f"  host overflow scratch: {_size(self.host_scratch_bytes)}",
             f"  total device buffer: {_size(self.total_device_buffer_bytes)}",
-            f"  activation slot minimum/balanced full-save/maximum useful: "
-            f"{_size(self.minimum_activation_slot_bytes)} / "
-            f"{_size(self.balanced_full_save_activation_slot_bytes)} / "
-            f"{_size(self.maximum_useful_activation_slot_bytes)}",
+            "  activation slot minimum/balanced full-save/maximum useful: "
+            + (
+                "see per-slot table"
+                if isinstance(self.activation_slot_bytes, tuple)
+                else f"{_size(minima[0] if minima else 0)} / "
+                f"{_size(balanced[0] if balanced else 0)} / "
+                f"{_size(useful[0] if useful else 0)}"
+            ),
             f"  virtual address range: {_size(self.total_virtual_bytes)}; {recompute}",
             capacity_boundary,
         ]
+        if isinstance(self.activation_slot_bytes, tuple):
+            lines.append(
+                "  slot | layers | minimum bytes | balanced bytes | useful bytes | selected bytes"
+            )
+            for slot, (minimum, full, maximum, capacity) in enumerate(
+                zip(minima, balanced, useful, capacities, strict=True)
+            ):
+                depth = minimum // self.saved_input_bytes_per_layer
+                lines.append(
+                    f"  {slot} | {depth} | {minimum:,} | {full:,} | {maximum:,} | {capacity:,}"
+                )
         if self.inference_operand_bytes is not None:
             lines.append(
                 "  physical Mega inference operands: "
@@ -817,6 +875,7 @@ def _resolve_cuda_device(
 def _model_config(
     config: Config,
     *,
+    num_moe_layers: int,
     ep_size: int | None = None,
     num_local_input_tokens: int | None = None,
 ) -> ModelConfig:
@@ -824,6 +883,8 @@ def _model_config(
 
     Args:
         config: Public distributed MoE configuration.
+        num_moe_layers: Maximum MoE-layer depth over all activation slots,
+            resolved once at setup and cached on the activation buffer.
         ep_size: Expert-parallel group size. Required for topology-aware
             block-scaled capacity planning.
         num_local_input_tokens: Actual local tokens for one invocation. ``None``
@@ -867,7 +928,7 @@ def _model_config(
         ),
         topk=config.top_k,
         max_imbalance_factor=config.device_scratch_capacity_factor,
-        num_moe_layers=config.max_moe_layers_per_activation_slot,
+        num_moe_layers=num_moe_layers,
         blockscaled_storage=block_scaled_storage,
         num_local_experts=num_local_experts,
         routing_world_size=ep_size,
@@ -954,29 +1015,26 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
         config,
         device_scratch_capacity_factor=effective_device_scratch_capacity_factor,
     )
-    model_config = _model_config(effective_config, ep_size=ep_size)
     num_slots = 0 if config.inference else config.num_activation_slots
+    per_slot = isinstance(
+        config.max_moe_layers_per_activation_slot, tuple
+    ) or isinstance(config.activation_slot_bytes, tuple)
+    # Scalar configuration plans one representative slot in constant space;
+    # its activation total scales by num_slots below.
+    num_planned_slots = num_slots if per_slot else 1
+    slot_depths = _slot_values(
+        config.max_moe_layers_per_activation_slot,
+        num_planned_slots,
+        "max_moe_layers_per_activation_slot",
+        minimum=1,
+    )
+    model_config = _model_config(
+        effective_config, num_moe_layers=max(slot_depths), ep_size=ep_size
+    )
     if config.inference:
         device_scratch = _align_memory(model_config.min_buffer_size(0))
-        minimum_slot_bytes = 0
-        balanced_full_save_slot_bytes = 0
     else:
         device_scratch = model_config.scratch_mem_size
-        saved_input_bytes_per_layer = model_config.saved_act_mem_size(0, recompute=True)
-        minimum_slot_bytes = _align_memory(
-            config.max_moe_layers_per_activation_slot * saved_input_bytes_per_layer
-        )
-        balanced_full_save_slot_bytes = _align_memory(
-            config.max_moe_layers_per_activation_slot
-            * model_config.saved_act_mem_size(
-                model_config._max_recv_tokens(1.0), recompute=False
-            )
-        )
-        if balanced_full_save_slot_bytes < minimum_slot_bytes:
-            raise RuntimeError(
-                "balanced full-save activation state is smaller than mandatory "
-                "layer inputs"
-            )
     total_factor = effective_device_scratch_capacity_factor
     host_scratch = 0
     if config.vmm is not None:
@@ -1019,41 +1077,80 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
         )
         device_scratch = max(device_scratch, inference_operand_bytes)
     if config.inference:
-        maximum_useful_slot_bytes = 0
-        selected_slot_bytes = 0
+        minima = balanced = useful = selected = ()
     else:
-        maximum_useful_slot_bytes = _align_memory(
-            config.max_moe_layers_per_activation_slot
-            * model_config.saved_act_mem_size(
-                model_config._max_recv_tokens(total_factor), recompute=False
+        saved_input_bytes_per_layer = model_config.saved_act_mem_size(0, recompute=True)
+        balanced_layer_bytes = model_config.saved_act_mem_size(
+            model_config._max_recv_tokens(1.0), recompute=False
+        )
+        if balanced_layer_bytes < saved_input_bytes_per_layer:
+            raise RuntimeError(
+                "balanced full-save activation state is smaller than mandatory "
+                "layer inputs"
             )
+        minima = tuple(
+            _align_memory(depth * saved_input_bytes_per_layer) for depth in slot_depths
+        )
+        balanced = tuple(
+            _align_memory(depth * balanced_layer_bytes) for depth in slot_depths
+        )
+        useful_layer_bytes = model_config.saved_act_mem_size(
+            model_config._max_recv_tokens(total_factor), recompute=False
+        )
+        useful = tuple(
+            _align_memory(depth * useful_layer_bytes) for depth in slot_depths
         )
         if config.activation_slot_bytes is not None:
-            if config.activation_slot_bytes < minimum_slot_bytes:
-                raise ValueError(
-                    f"activation_slot_bytes={config.activation_slot_bytes} is below "
-                    f"the minimum required {minimum_slot_bytes} bytes"
-                )
-            selected_slot_bytes = _align_memory(config.activation_slot_bytes)
+            requests = _slot_values(
+                config.activation_slot_bytes,
+                num_planned_slots,
+                "activation_slot_bytes",
+                minimum=0,
+            )
+            for slot, (request, minimum) in enumerate(
+                zip(requests, minima, strict=True)
+            ):
+                if request < minimum:
+                    raise ValueError(
+                        f"activation_slot_bytes={request} for slot {slot} is below "
+                        f"the minimum required {minimum} bytes"
+                    )
+            selected = tuple(_align_memory(request) for request in requests)
         elif config.activation_slot_capacity_factor is not None:
-            optional_balanced_bytes = balanced_full_save_slot_bytes - minimum_slot_bytes
-            selected_slot_bytes = _align_memory(
-                minimum_slot_bytes
-                + math.ceil(
-                    config.activation_slot_capacity_factor * optional_balanced_bytes
+            selected = tuple(
+                _align_memory(
+                    minimum
+                    + math.ceil(
+                        config.activation_slot_capacity_factor * (full - minimum)
+                    )
                 )
+                for minimum, full in zip(minima, balanced, strict=True)
             )
         else:
-            selected_slot_bytes = minimum_slot_bytes
-        if selected_slot_bytes > maximum_useful_slot_bytes:
-            logger.warning(
-                "activation_slot_bytes=%d exceeds the maximum useful %d bytes "
-                "for this context",
-                selected_slot_bytes,
-                maximum_useful_slot_bytes,
-            )
-    total_activation_bytes = num_slots * selected_slot_bytes
+            selected = minima
+        for slot, (capacity, maximum) in enumerate(zip(selected, useful, strict=True)):
+            if capacity > maximum:
+                logger.warning(
+                    "activation_slot_bytes=%d for slot %d exceeds the maximum "
+                    "useful %d bytes for this context",
+                    capacity,
+                    slot,
+                    maximum,
+                )
+    # Scalar configuration reports its representative slot; inference has none.
+    (
+        minimum_slot_bytes,
+        balanced_full_save_slot_bytes,
+        maximum_useful_slot_bytes,
+        selected_slot_bytes,
+    ) = (
+        values if per_slot else max(values, default=0)
+        for values in (minima, balanced, useful, selected)
+    )
+    total_activation_bytes = sum(selected) if per_slot else num_slots * sum(selected)
     total_device_buffer = total_activation_bytes + device_scratch
+    if total_device_buffer + host_scratch > torch.iinfo(torch.int64).max:
+        raise ValueError("activation and scratch byte offsets exceed int64")
     balanced_rows = config.max_num_local_input_tokens * config.top_k
     device_rows = model_config.max_recv_tokens
     total_rows = model_config._max_recv_tokens(total_factor)
@@ -1132,6 +1229,8 @@ def _resolve_vmm_physical_plan(
         else section_total
     )
     device_scratch_section += allocator_total - section_total
+    if allocator_total > torch.iinfo(torch.int64).max:
+        raise ValueError("physical VMM byte offsets exceed int64")
     return dataclasses.replace(
         plan,
         total_virtual_bytes=allocator_total,
@@ -1702,6 +1801,7 @@ def create_context(  # noqa: C901
                 device_scratch_size=plan.vmm_device_scratch_section_bytes,
                 host_scratch_size=plan.vmm_host_section_bytes,
                 inference_mode=config.inference,
+                activation_slot_bytes=plan.activation_slot_bytes,
             )
         except Exception:
             _close_vmm_prefetch(vmm_prefetch)
@@ -1719,9 +1819,12 @@ def create_context(  # noqa: C901
             num_activation_slots=config.num_activation_slots,
             num_moe_layers=config.max_moe_layers_per_activation_slot,
             inference_mode=config.inference,
+            activation_slot_bytes=plan.activation_slot_bytes,
         )
     activation_buffer.scratch_capacity_factor = plan.total_scratch_capacity_factor
-    activation_buffer.model_config = _model_config(config, ep_size=world_size)
+    activation_buffer.model_config = _model_config(
+        config, num_moe_layers=activation_buffer.num_moe_layers, ep_size=world_size
+    )
     if plan.inference_operand_bytes is not None:
         # Static inference views reserve scratch without invoking the offset
         # planner. Reset must retain that reservation in its peak accounting.
@@ -2079,15 +2182,13 @@ class _Bf16Autograd(torch.autograd.Function):
             num_recv_rows_1 = num_recv_rows_1.clone()
         model_config = _model_config(
             config,
+            num_moe_layers=activation_buffer.num_moe_layers,
             ep_size=dist.get_world_size(context.group),
             num_local_input_tokens=num_local_input_tokens,
         )
         validate_buffer_capacity(
-            buffer_size=activation_buffer.buffer.numel(),
+            buffer_status=activation_buffer,
             model_config=model_config,
-            num_activation_slots=(
-                0 if config.inference else activation_buffer.num_activation_slots
-            ),
         )
         num_recv_rows_per_rank_R = (
             torch.empty_like(routing.num_tokens_per_rank) if save_for_backward else None
@@ -3409,6 +3510,8 @@ def _run_bf16_registered_backward(
         postprocess_context,
     ) = state_tensors
     context = _get_context(context_id)
+    activation_buffer = context.activation_buffer
+    assert activation_buffer is not None
     postprocess_config = _rmsnorm_from_registered_args(
         None,
         rmsnorm_enabled,
@@ -3443,6 +3546,7 @@ def _run_bf16_registered_backward(
         num_local_input_tokens=grad_output_TD.shape[0],
         model_config=_model_config(
             context.config,
+            num_moe_layers=activation_buffer.num_moe_layers,
             ep_size=dist.get_world_size(context.group),
             num_local_input_tokens=grad_output_TD.shape[0],
         ),

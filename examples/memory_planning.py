@@ -21,3 +21,16 @@ config = dist_moe.Config(
     vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=2.0),
 )
 print(dist_moe.plan_memory(config, ep_size=2).explain())
+
+# Distinct physical-slot depths retain one shared scratch frame.
+unequal_config = dist_moe.Config(
+    max_num_local_input_tokens=4,
+    hidden_dim=128,
+    intermediate_dim=128,
+    top_k=2,
+    num_experts=4,
+    max_moe_layers_per_activation_slot=(1, 4, 1),
+    num_activation_slots=3,
+    activation_slot_capacity_factor=1.0,
+)
+print(dist_moe.plan_memory(unequal_config, ep_size=2).explain())

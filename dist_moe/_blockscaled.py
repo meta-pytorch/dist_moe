@@ -1735,14 +1735,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 num_recv_tokens = routing.num_tokens_per_rank[
                     local_rank : local_rank + 1
                 ].clone()
-                buffer_capacity = activation_buffer.buffer.numel()
-                capacity_num_activation_slots = (
-                    0 if inference_mode else activation_buffer.num_activation_slots
-                )
                 validate_buffer_capacity(
-                    buffer_size=buffer_capacity,
+                    buffer_status=activation_buffer,
                     model_config=model_config,
-                    num_activation_slots=capacity_num_activation_slots,
                 )
                 num_recv_tokens_per_rank_snapshot = (
                     torch.empty_like(routing.num_tokens_per_rank)
@@ -3906,7 +3901,7 @@ def _run_block_scaled_registered_backward(
             max_imbalance_factor=_scratch_imbalance_factor(
                 activation_buffer, context.config.device_scratch_capacity_factor
             ),
-            num_moe_layers=context.config.max_moe_layers_per_activation_slot,
+            num_moe_layers=activation_buffer.num_moe_layers,
             num_local_experts=w13_EFD.shape[0],
             routing_world_size=dist.get_world_size(context.group),
             routing_m_multiple=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,

@@ -341,6 +341,87 @@ class DistMoeMemoryPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "minimum required 2048"):
             dist_moe.plan_memory(config, ep_size=2)
 
+    def test_unequal_slot_budgets_match_independent_scalar_plans(self) -> None:
+        """Per-slot limits reuse scalar sizing without duplicating scratch.
+
+        Independent one-slot plans are the existing sizing oracle, including
+        block-scaled padding, hidden alignment and the optional-state factor.
+        """
+        depths = (1, 3, 2)
+        fields = (
+            "minimum_activation_slot_bytes",
+            "balanced_full_save_activation_slot_bytes",
+            "maximum_useful_activation_slot_bytes",
+            "activation_slot_bytes",
+        )
+        for block_scaled in (None, dist_moe.BlockScaledConfig()):
+            for factor in (None, 0.0, 1.0, 1.5):
+                with self.subTest(block_scaled=block_scaled, factor=factor):
+                    scalar_plans = tuple(
+                        dist_moe.plan_memory(
+                            _config(
+                                max_moe_layers_per_activation_slot=depth,
+                                activation_slot_capacity_factor=factor,
+                                block_scaled=block_scaled,
+                            ),
+                            ep_size=2,
+                        )
+                        for depth in depths
+                    )
+                    config = _config(
+                        max_moe_layers_per_activation_slot=depths,
+                        num_activation_slots=len(depths),
+                        activation_slot_capacity_factor=factor,
+                        block_scaled=block_scaled,
+                    )
+                    plan = dist_moe.plan_memory(config, ep_size=2)
+                    for field in fields:
+                        self.assertEqual(
+                            getattr(plan, field),
+                            tuple(getattr(item, field) for item in scalar_plans),
+                        )
+                    self.assertEqual(
+                        plan.total_activation_bytes,
+                        sum(item.activation_slot_bytes for item in scalar_plans),
+                    )
+                    self.assertEqual(
+                        plan.device_scratch_bytes, scalar_plans[0].device_scratch_bytes
+                    )
+                    self.assertEqual(
+                        plan.host_scratch_bytes, scalar_plans[0].host_scratch_bytes
+                    )
+                    exact_requests = tuple(
+                        item.minimum_activation_slot_bytes + 1 for item in scalar_plans
+                    )
+                    exact = dist_moe.plan_memory(
+                        dataclasses.replace(
+                            config,
+                            activation_slot_capacity_factor=None,
+                            activation_slot_bytes=exact_requests,
+                        ),
+                        ep_size=2,
+                    )
+                    self.assertEqual(
+                        exact.activation_slot_bytes,
+                        tuple(
+                            (request + 127) // 128 * 128 for request in exact_requests
+                        ),
+                    )
+                    common_request = max(exact_requests)
+                    common = dist_moe.plan_memory(
+                        dataclasses.replace(
+                            config,
+                            activation_slot_capacity_factor=None,
+                            activation_slot_bytes=common_request,
+                        ),
+                        ep_size=2,
+                    )
+                    self.assertEqual(len(set(common.activation_slot_bytes)), 1)
+                    self.assertEqual(
+                        common.total_activation_bytes,
+                        len(depths) * common.activation_slot_bytes[0],
+                    )
+
     def test_host_overflow_must_extend_device_capacity(self) -> None:
         """Combined VMM capacity cannot be smaller than device capacity."""
         config = _config(
@@ -548,6 +629,7 @@ class VmmOwnershipTest(unittest.TestCase):
             vmm_device_scratch_section_bytes=4096,
             total_virtual_bytes=12288,
             total_activation_bytes=4096,
+            activation_slot_bytes=4096,
             device_scratch_bytes=4096,
             explain=lambda: "test VMM plan",
         )
@@ -971,7 +1053,7 @@ class DistMoeVmmAllocationTest(unittest.TestCase):
         reset_state()
 
     def test_prefetched_context_uses_host_overflow_and_releases_it(self) -> None:
-        """BF16 context-owned prefetch builds and releases the VMM-backed activation buffer."""
+        """Unequal BF16 slots preserve the prefetched device-host-device layout."""
         dist.init_process_group(
             backend="fake",
             store=dist.HashStore(),
@@ -985,7 +1067,8 @@ class DistMoeVmmAllocationTest(unittest.TestCase):
             intermediate_dim=8192,
             top_k=1,
             num_experts=1,
-            max_moe_layers_per_activation_slot=1,
+            max_moe_layers_per_activation_slot=(1, 2),
+            num_activation_slots=2,
             device_scratch_capacity_factor=0.5,
             vmm=dist_moe.VmmConfig(total_scratch_capacity_factor=1.0),
         )
@@ -1032,6 +1115,7 @@ class DistMoeVmmAllocationTest(unittest.TestCase):
 
         def execute(current: dist_moe.Context) -> None:
             """Run one BF16 forward/backward and require host-scratch use."""
+            current.select_activation_slot(1, 1)
             torch.manual_seed(19)
             x_TD = torch.randn(
                 config.max_num_local_input_tokens,
@@ -1079,6 +1163,10 @@ class DistMoeVmmAllocationTest(unittest.TestCase):
             )
             output_TD.float().sum().backward()
             self.assertIsNotNone(x_TD.grad)
+            torch.testing.assert_close(
+                current.activation_buffer.buffer_offsets,
+                current.activation_buffer.initial_buffer_offsets,
+            )
             overflow = current.activation_buffer.check_overflow()
             self.assertIsNotNone(overflow.host_scratch_used)
             self.assertGreater(overflow.host_scratch_used, 0)

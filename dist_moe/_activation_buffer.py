@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from itertools import accumulate
 from logging import getLogger
 
 import torch
@@ -61,6 +62,7 @@ from ._activation_buffer_planner_kernel import (
     BLOCKSCALED_DISPATCH_ROW_ALIGNMENT_BYTES,
     MEMORY_ALIGNMENT,
 )
+from ._activation_slots import _slot_values
 from .kernels.activation_buffer import (
     ACTIVATION_OFFSET_COUNT,
     ACTIVATION_ROW_SCALE_STORAGE_MULTIPLE,
@@ -255,10 +257,9 @@ class ActivationBuffer:
     # Index N tracks the shared scratch region.
     # This captures peak memory usage, not just final state after de-allocation.
     peak_min_free_space: torch.Tensor
-    # Effective bytes in each activation slot.
-    # (buffer_size - scratch_size) // N, aligned to MEMORY_ALIGNMENT.
+    # Effective aligned bytes: a uniform scalar or a per-slot tuple.
     # Zero in inference mode.
-    activation_slot_bytes: int = 0
+    activation_slot_bytes: int | tuple[int, ...] = 0
     # Number of activation slots (N).
     num_activation_slots: int = 1
     # Immutable int64 IDs for every physical activation slot. Selecting a view
@@ -272,6 +273,8 @@ class ActivationBuffer:
     )
     # Number of MoE layers in the model (for buffer capacity validation).
     num_moe_layers: int = 1
+    # Immutable per-slot limits; num_moe_layers retains the scalar maximum.
+    moe_layer_limits: tuple[int, ...] = ()
     # Static local layer depth selected for the next planner invocation.
     _num_moe_layers_in_selected_slot: int = 1
     # Terminal device-backed hot-scratch section in a VMM allocation.
@@ -288,8 +291,10 @@ class ActivationBuffer:
     # In inference mode the buffer has zero-sized activation slots and the
     # full allocation is used as the shared scratch region.
     inference_mode: bool = False
-    # Reference to ModelConfig for computing overflow suggestions (new scratch
-    # size from a suggested factor, min_buffer_size, etc.). Set after creation.
+    # Static maximum-geometry ModelConfig. Set after creation; required by the
+    # activation-saving forward planner's lookahead and used for overflow
+    # suggestions (new scratch size from a suggested factor, min_buffer_size,
+    # etc.).
     model_config: ModelConfig | None = None
     # Tensor [N] int64 tracking current MoE layer index per activation slot.
     # Incremented in forward, decremented in backward. Used for look-ahead
@@ -302,6 +307,11 @@ class ActivationBuffer:
     # writes to CUDA tensors and `.cpu()` validation are illegal.
     initial_buffer_offsets: torch.Tensor = dataclasses.field(init=False)
     initial_peak_min_free_space: torch.Tensor = dataclasses.field(init=False)
+    _activation_prefix_bytes: int = dataclasses.field(init=False)
+    _input_capacity_per_layer: int = dataclasses.field(init=False)
+    # Uniform capacity that specializes the planners as a constexpr; None
+    # selects the per-slot reset-offset table for unequal capacities.
+    _uniform_slot_bytes: int | None = dataclasses.field(init=False)
     # Pinned staging for begin_check_overflow(); allocated once on first use.
     _overflow_check_staging: torch.Tensor | None = dataclasses.field(
         default=None, init=False, repr=False
@@ -310,18 +320,47 @@ class ActivationBuffer:
     def __post_init__(self) -> None:
         """Align the allocation and snapshot its initial planner state."""
         self.buffer = _normalize_aligned_buffer(self.buffer)
-        initial_offsets = [
-            i * self.activation_slot_bytes for i in range(self.num_activation_slots)
-        ]
+        capacities = _slot_values(
+            self.activation_slot_bytes,
+            self.num_activation_slots,
+            "activation_slot_bytes",
+            minimum=0,
+        )
+        if not self.moe_layer_limits:
+            self.moe_layer_limits = _slot_values(
+                self.num_moe_layers,
+                self.num_activation_slots,
+                "num_moe_layers",
+                minimum=1,
+            )
+        self._activation_prefix_bytes = sum(capacities)
+        self._uniform_slot_bytes = (
+            self.activation_slot_bytes
+            if isinstance(self.activation_slot_bytes, int)
+            else None
+        )
+        self._input_capacity_per_layer = min(
+            (
+                capacity // depth
+                for capacity, depth in zip(
+                    capacities, self.moe_layer_limits, strict=True
+                )
+            ),
+            default=0,
+        )
+        self._num_moe_layers_in_selected_slot = (
+            self.moe_layer_limits[0]
+            if self.num_activation_slots
+            else self.num_moe_layers
+        )
+        initial_offsets = list(accumulate(capacities, initial=0))[:-1]
         _assert_slot_boundaries_aligned(initial_offsets + [self.buffer.numel()])
         self.initial_buffer_offsets = torch.tensor(
             initial_offsets + [self.buffer.numel()],
             dtype=self.buffer_offsets.dtype,
             device=self.buffer_offsets.device,
         )
-        initial_peak_min_free_space = [self.activation_slot_bytes] * (
-            self.num_activation_slots
-        )
+        initial_peak_min_free_space = list(capacities)
         self.initial_peak_min_free_space = torch.tensor(
             initial_peak_min_free_space + [self.scratch_region_size],
             dtype=self.peak_min_free_space.dtype,
@@ -341,9 +380,7 @@ class ActivationBuffer:
     @property
     def scratch_region_size(self) -> int:
         """Size in bytes of the shared scratch region."""
-        return (
-            self.buffer.numel() - self.num_activation_slots * self.activation_slot_bytes
-        )
+        return self.buffer.numel() - self._activation_prefix_bytes
 
     @staticmethod
     def _canonicalize_layout(
@@ -392,7 +429,10 @@ class ActivationBuffer:
         scratch_mem_size_in_bytes: int,
         num_activation_slots: int,
         inference_mode: bool,
-    ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        activation_slot_bytes: int | tuple[int, ...] | None = None,
+    ) -> tuple[
+        int | tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
         """Build the device tensors that describe an activation layout.
 
         Args:
@@ -402,14 +442,17 @@ class ActivationBuffer:
             scratch_mem_size_in_bytes: Requested scratch reservation.
             num_activation_slots: Effective activation-slot count.
             inference_mode: Whether the allocation is scratch-only.
+            activation_slot_bytes: Optional exact, aligned capacities from the
+                resolved plan. None preserves the uniform legacy layout.
 
         Returns:
-            Activation slot size, offsets, per-rank saved byte counts,
-            minimum free-space counters, and per-slot MoE layer IDs.
+            Activation slot bytes (a scalar when all slots are equal, else the
+            per-slot tuple), offsets, per-rank saved byte counts, minimum
+            free-space counters, and per-slot MoE layer IDs.
         """
         if inference_mode:
-            activation_slot_bytes = 0
-        else:
+            capacities = ()
+        elif activation_slot_bytes is None:
             activation_slot_bytes = (
                 (total_size_in_bytes - scratch_mem_size_in_bytes)
                 // num_activation_slots
@@ -424,23 +467,34 @@ class ActivationBuffer:
                     f"scratch_mem_size_in_bytes={scratch_mem_size_in_bytes}, "
                     f"num_activation_slots={num_activation_slots}"
                 )
-        assert activation_slot_bytes % MEMORY_ALIGNMENT == 0, activation_slot_bytes
-        offsets = [i * activation_slot_bytes for i in range(num_activation_slots)] + [
-            total_size_in_bytes
-        ]
+            capacities = (activation_slot_bytes,) * num_activation_slots
+        else:
+            capacities = _slot_values(
+                activation_slot_bytes,
+                num_activation_slots,
+                "activation_slot_bytes",
+                minimum=MEMORY_ALIGNMENT,
+            )
+        _assert_slot_boundaries_aligned(list(capacities))
+        activation_bytes = sum(capacities)
+        if activation_bytes + scratch_mem_size_in_bytes > total_size_in_bytes:
+            raise ValueError(
+                "resolved activation slots do not leave the required scratch"
+            )
+        # Uniform capacities keep the old constexpr planner specialization.
+        activation_slot_bytes = (
+            capacities if len(set(capacities)) > 1 else max(capacities, default=0)
+        )
+        offsets = list(accumulate(capacities, initial=0))[:-1] + [total_size_in_bytes]
         _assert_slot_boundaries_aligned(offsets)
 
         buffer_offsets = torch.tensor(offsets, dtype=torch.int64, device=device)
         saved_activation_bytes_per_rank = torch.zeros(
             num_activation_slots * ep_size, dtype=torch.int64, device=device
         )
-        scratch_region_size = (
-            total_size_in_bytes - num_activation_slots * activation_slot_bytes
-        )
+        scratch_region_size = total_size_in_bytes - activation_bytes
         assert scratch_region_size % MEMORY_ALIGNMENT == 0, scratch_region_size
-        peak_init = [activation_slot_bytes] * num_activation_slots + [
-            scratch_region_size
-        ]
+        peak_init = list(capacities) + [scratch_region_size]
         peak_min_free_space = torch.tensor(peak_init, dtype=torch.int64, device=device)
         moe_layer_id = torch.zeros(
             num_activation_slots, dtype=torch.int64, device=device
@@ -462,8 +516,9 @@ class ActivationBuffer:
         device: torch.device,
         scratch_mem_size_in_bytes: int,
         num_activation_slots: int,
-        num_moe_layers: int,
+        num_moe_layers: int | tuple[int, ...],
         inference_mode: bool = False,
+        activation_slot_bytes: int | tuple[int, ...] | None = None,
     ) -> ActivationBuffer:
         """Create an ActivationBuffer with fields initialized.
 
@@ -479,10 +534,12 @@ class ActivationBuffer:
                 Must be > 0.
             num_activation_slots: Number of activation slots. Ignored in
                 inference mode, where no activation slots are allocated.
-            num_moe_layers: Number of MoE layers in the model. Used for
-                look-ahead recompute decision and buffer capacity validation.
+            num_moe_layers: One layer limit for all slots or a tuple of limits.
+                The maximum remains scalar geometry; selection uses each limit.
             inference_mode: If True, reserve the full buffer as scratch and
                 create zero-sized activation slots.
+            activation_slot_bytes: Exact aligned capacities, or None for the
+                legacy uniform partition of the supplied allocation.
 
         Returns:
             ActivationBuffer with uninitialized buffer and initialized offsets.
@@ -518,6 +575,7 @@ class ActivationBuffer:
             scratch_mem_size_in_bytes=scratch_mem_size_in_bytes,
             num_activation_slots=N,
             inference_mode=inference_mode,
+            activation_slot_bytes=activation_slot_bytes,
         )
 
         activation_slot_ids_S = torch.arange(
@@ -525,6 +583,7 @@ class ActivationBuffer:
         )
         activation_slot_id_1 = activation_slot_ids_S.narrow(0, 0, 1)
 
+        layer_limits = _slot_values(num_moe_layers, N, "num_moe_layers", minimum=1)
         return cls(
             buffer=buffer,
             buffer_offsets=buffer_offsets,
@@ -534,8 +593,10 @@ class ActivationBuffer:
             activation_slot_bytes=activation_slot_bytes,
             activation_slot_ids_S=activation_slot_ids_S,
             activation_slot_id_1=activation_slot_id_1,
-            num_moe_layers=num_moe_layers,
-            _num_moe_layers_in_selected_slot=num_moe_layers,
+            num_moe_layers=(
+                num_moe_layers if isinstance(num_moe_layers, int) else max(layer_limits)
+            ),
+            moe_layer_limits=layer_limits,
             moe_layer_id=moe_layer_id,
             inference_mode=inference_mode,
         )
@@ -547,11 +608,12 @@ class ActivationBuffer:
         ep_size: int,
         scratch_mem_size_in_bytes: int,
         num_activation_slots: int,
-        num_moe_layers: int,
+        num_moe_layers: int | tuple[int, ...],
         required_size_in_bytes: int | None = None,
         device_scratch_size: int | None = None,
         host_scratch_size: int | None = None,
         inference_mode: bool = False,
+        activation_slot_bytes: int | tuple[int, ...] | None = None,
     ) -> ActivationBuffer:
         """Create an ActivationBuffer from a pre-allocated buffer tensor.
 
@@ -566,7 +628,7 @@ class ActivationBuffer:
             scratch_mem_size_in_bytes: Size of pre-reserved scratch region in bytes.
             num_activation_slots: Number of activation slots. Ignored in
                 inference mode, where no activation slots are allocated.
-            num_moe_layers: Number of MoE layers in the model.
+            num_moe_layers: Scalar broadcast or per-slot MoE-layer limits.
             required_size_in_bytes: Optional exact aligned view size. Extra
                 bytes in the owning allocation are excluded from the buffer.
             device_scratch_size: When VMM is used, the device-resident portion
@@ -576,6 +638,8 @@ class ActivationBuffer:
                 all scratch is on device.
             inference_mode: If True, reserve the full buffer as scratch and
                 create zero-sized activation slots.
+            activation_slot_bytes: Exact aligned capacities, or None for the
+                legacy uniform partition of the supplied allocation.
 
         Returns:
             ActivationBuffer wrapping the provided buffer.
@@ -605,6 +669,7 @@ class ActivationBuffer:
             scratch_mem_size_in_bytes=scratch_mem_size_in_bytes,
             num_activation_slots=N,
             inference_mode=inference_mode,
+            activation_slot_bytes=activation_slot_bytes,
         )
 
         activation_slot_ids_S = torch.arange(
@@ -612,6 +677,7 @@ class ActivationBuffer:
         )
         activation_slot_id_1 = activation_slot_ids_S.narrow(0, 0, 1)
 
+        layer_limits = _slot_values(num_moe_layers, N, "num_moe_layers", minimum=1)
         return cls(
             buffer=buffer,
             buffer_offsets=buffer_offsets,
@@ -621,8 +687,10 @@ class ActivationBuffer:
             activation_slot_bytes=activation_slot_bytes,
             activation_slot_ids_S=activation_slot_ids_S,
             activation_slot_id_1=activation_slot_id_1,
-            num_moe_layers=num_moe_layers,
-            _num_moe_layers_in_selected_slot=num_moe_layers,
+            num_moe_layers=(
+                num_moe_layers if isinstance(num_moe_layers, int) else max(layer_limits)
+            ),
+            moe_layer_limits=layer_limits,
             moe_layer_id=moe_layer_id,
             device_scratch_size=device_scratch_size,
             host_scratch_size=host_scratch_size,
@@ -647,7 +715,11 @@ class ActivationBuffer:
         self.peak_min_free_space.copy_(self.initial_peak_min_free_space)
         self.moe_layer_id.zero_()
         self.activation_slot_id_1 = self.activation_slot_ids_S.narrow(0, 0, 1)
-        self._num_moe_layers_in_selected_slot = self.num_moe_layers
+        self._num_moe_layers_in_selected_slot = (
+            self.moe_layer_limits[0]
+            if self.num_activation_slots
+            else self.num_moe_layers
+        )
 
     def select_activation_slot(
         self,
@@ -664,8 +736,8 @@ class ActivationBuffer:
         Args:
             activation_slot: Physical activation slot selected for the next
                 execution interval.
-            num_moe_layers_in_slot: Maximum MoE-layer depth assigned to the
-                selected activation slot.
+            num_moe_layers_in_slot: Actual layer count for the selected owner,
+                bounded by that physical slot's declared capacity.
 
         Raises:
             ValueError: If the slot or layer count is outside the configured
@@ -678,10 +750,11 @@ class ActivationBuffer:
                 f"activation slot must be in [0, {self.num_activation_slots}), "
                 f"got {activation_slot}"
             )
-        if not 1 <= num_moe_layers_in_slot <= self.num_moe_layers:
+        depth_limit = self.moe_layer_limits[activation_slot]
+        if not 1 <= num_moe_layers_in_slot <= depth_limit:
             raise ValueError(
                 "num_moe_layers_in_slot must be in "
-                f"[1, {self.num_moe_layers}], got {num_moe_layers_in_slot}"
+                f"[1, {depth_limit}] for slot {activation_slot}, got {num_moe_layers_in_slot}"
             )
         self.activation_slot_id_1 = self.activation_slot_ids_S.narrow(
             0, activation_slot, 1
@@ -765,8 +838,11 @@ class ActivationBuffer:
 
         # Collect per-slot stats.
         slot_parts = []
+        capacities = _slot_values(
+            self.activation_slot_bytes, N, "activation_slot_bytes", minimum=0
+        )
         for i in range(N):
-            slot_bytes = self.activation_slot_bytes
+            slot_bytes = capacities[i]
             min_free = peak_values[i]
             max_used = slot_bytes - min_free
             activation_used_total += max_used
@@ -831,7 +907,7 @@ class ActivationBuffer:
         total_max_used = activation_used_total + scratch_max_used
         if self.device_scratch_size is not None:
             assert host_scratch_size is not None and host_scratch_used is not None
-            device_reserved = N * self.activation_slot_bytes + device_scratch_size
+            device_reserved = self._activation_prefix_bytes + device_scratch_size
             host_reserved = host_scratch_size
             device_used = activation_used_total + device_scratch_used
             host_used = host_scratch_used
@@ -927,18 +1003,31 @@ class ActivationBuffer:
         # 2. Activation overflow -> increase each slot's capacity.
         suggested_slot_bytes = self.activation_slot_bytes
         if max_activation_overflow > 0:
-            suggested_slot_bytes = _align_bytes(
-                int(self.activation_slot_bytes + max_activation_overflow * 1.25)
-            )
+            if isinstance(self.activation_slot_bytes, tuple):
+                suggested_slot_bytes = tuple(
+                    _align_bytes(capacity + int(max(0, -peak_values[slot]) * 1.25))
+                    for slot, capacity in enumerate(self.activation_slot_bytes)
+                )
+            else:
+                suggested_slot_bytes = _align_bytes(
+                    int(self.activation_slot_bytes + max_activation_overflow * 1.25)
+                )
 
         # 3. Suggest the public activation budget if it needs to increase.
-        if suggested_slot_bytes > self.activation_slot_bytes:
-            adjustments.append(
-                f"config.activation_slot_bytes: {self.activation_slot_bytes} "
-                f"({self.activation_slot_bytes / BYTES_PER_GB:.2f} GB) -> "
-                f"{suggested_slot_bytes} "
-                f"({suggested_slot_bytes / BYTES_PER_GB:.2f} GB)"
-            )
+        if suggested_slot_bytes != self.activation_slot_bytes:
+            if isinstance(self.activation_slot_bytes, int) and isinstance(
+                suggested_slot_bytes, int
+            ):
+                adjustments.append(
+                    f"config.activation_slot_bytes: {self.activation_slot_bytes} "
+                    f"({self.activation_slot_bytes / BYTES_PER_GB:.2f} GB) -> "
+                    f"{suggested_slot_bytes} ({suggested_slot_bytes / BYTES_PER_GB:.2f} GB)"
+                )
+            else:
+                adjustments.append(
+                    f"config.activation_slot_bytes: {self.activation_slot_bytes} "
+                    f"-> {suggested_slot_bytes}"
+                )
 
         suggestion_block = ""
         if adjustments:
@@ -1837,62 +1926,39 @@ class ModelConfig:
 
 
 def validate_buffer_capacity(
-    buffer_size: int,
+    buffer_status: ActivationBuffer,
     model_config: ModelConfig,
-    num_activation_slots: int = 1,
 ) -> None:
-    """Validate that buffer can hold all MoE layers in recompute mode.
+    """Check one invocation against cached slot and scratch limits.
 
-    This is a host-side check that raises an exception early if the buffer is
-    too small. The minimum required size is:
-        N * (num_moe_layers * saved_x_per_layer) + scratch_mem_size
-    where N is num_activation_slots. At this size every layer recomputes;
-    larger buffers allow some layers to skip recompute.
+    Each slot's bytes-per-layer lower bound is resolved once at construction,
+    so unequal layouts need neither an average capacity nor a per-forward loop.
 
     Args:
-        buffer_size: Size of the activation buffer in bytes.
-        model_config: ModelConfig with model dimensions, max_imbalance_factor,
-            and num_moe_layers.
-        num_activation_slots: Number of activation slots. Use zero to
-            validate only scratch capacity for inference.
+        buffer_status: Context-owned immutable layout and mutable cursors.
+        model_config: This invocation's ModelConfig; supplies the required
+            scratch size and the mandatory saved input bytes per layer.
 
     Raises:
-        ValueError: If buffer_size < min_buffer_size.
+        ValueError: If an input or temporary frame exceeds its reserved region.
     """
-    min_size = model_config.min_buffer_size(num_activation_slots=num_activation_slots)
-    if buffer_size < min_size:
-        if num_activation_slots == 0:
-            raise ValueError(
-                f"Activation buffer too small for inference: buffer_size={buffer_size} bytes, "
-                f"but minimum required is {min_size} bytes scratch. "
-                f"max_imbalance_factor={model_config.max_imbalance_factor}, "
-                f"num_tokens={model_config.num_tokens}, topk={model_config.topk}."
-            )
-        raise ValueError(
-            f"Activation buffer too small: buffer_size={buffer_size} bytes, "
-            f"but minimum required is {min_size} bytes "
-            f"({num_activation_slots} slots * {model_config.num_moe_layers} MoE layers "
-            f"* {model_config.saved_act_mem_size(0, recompute=True)} bytes/layer "
-            f"+ {model_config.scratch_mem_size} bytes scratch). "
-            f"max_imbalance_factor={model_config.max_imbalance_factor}, "
-            f"num_tokens={model_config.num_tokens}, topk={model_config.topk}."
-        )
-    if num_activation_slots == 0:
-        return
-    scratch_mem_size = model_config.scratch_mem_size
-    activation_slot_bytes = (
-        (buffer_size - scratch_mem_size)
-        // num_activation_slots
-        // MEMORY_ALIGNMENT
-        * MEMORY_ALIGNMENT
+    required_scratch = (
+        model_config.min_buffer_size(0)
+        if buffer_status.inference_mode
+        else model_config.scratch_mem_size
     )
-    if activation_slot_bytes <= 0:
+    if buffer_status.scratch_region_size < required_scratch:
         raise ValueError(
-            f"Activation buffer too small for {num_activation_slots} activation slots: "
-            f"buffer_size={buffer_size} bytes, scratch_mem_size={scratch_mem_size} bytes, "
-            f"leaving {buffer_size - scratch_mem_size} bytes for "
-            f"{num_activation_slots} slots (0 bytes per slot after alignment)."
+            f"Activation buffer too small: scratch={buffer_status.scratch_region_size} "
+            f"bytes, minimum required {required_scratch} bytes"
         )
+    if buffer_status.num_activation_slots:
+        required_input = model_config.saved_act_mem_size(0, recompute=True)
+        if required_input > buffer_status._input_capacity_per_layer:
+            raise ValueError(
+                f"Activation slot input exceeds capacity: {required_input} bytes/layer, "
+                f"minimum slot allowance {buffer_status._input_capacity_per_layer} bytes/layer"
+            )
 
 
 def validate_scratch_only_capacity(
@@ -2114,6 +2180,7 @@ def _get_blockscaled_forward_plan(
     model_config: ModelConfig,
     activation_slot_id_1: torch.Tensor,
     num_moe_layers_in_slot: int,
+    remaining_input_bytes: int,
     inference_mode: bool,
     scratch_only: bool,
 ) -> ForwardPlan:
@@ -2131,6 +2198,9 @@ def _get_blockscaled_forward_plan(
         model_config: Static planner model geometry.
         activation_slot_id_1: Device scalar selecting the physical slot.
         num_moe_layers_in_slot: Static MoE-layer depth of the selected slot.
+        remaining_input_bytes: Maximum-geometry mandatory input bytes that the
+            lookahead reserves for each unvisited layer; unused when
+            scratch-only.
         inference_mode: Whether to allocate scratch-only inference state.
         scratch_only: Whether a training-context forward has no backward
             consumer and therefore must not update activation-slot state.
@@ -2179,7 +2249,10 @@ def _get_blockscaled_forward_plan(
         intermediate_dim=model_config.intermediate_dim,
         capacity_rows=model_config.max_recv_tokens,
         microbatch_id_ptr=activation_slot_id_1,
-        activation_slot_bytes=buffer_status.activation_slot_bytes,
+        activation_slot_bytes=buffer_status._uniform_slot_bytes,
+        initial_buffer_offsets_ptr=buffer_status.initial_buffer_offsets,
+        activation_prefix_bytes=buffer_status._activation_prefix_bytes,
+        remaining_input_bytes=remaining_input_bytes,
         num_activation_slots=N,
         moe_layer_id_ptr=buffer_status.moe_layer_id,
         num_moe_layers=num_moe_layers_in_slot,
@@ -2288,7 +2361,9 @@ def _get_blockscaled_backward_plan(
         intermediate_dim=model_config.intermediate_dim,
         capacity_rows=model_config.max_recv_tokens,
         microbatch_id_ptr=forward_plan.activation_slot_id_1,
-        activation_slot_bytes=buffer_status.activation_slot_bytes,
+        activation_slot_bytes=buffer_status._uniform_slot_bytes,
+        initial_buffer_offsets_ptr=buffer_status.initial_buffer_offsets,
+        activation_prefix_bytes=buffer_status._activation_prefix_bytes,
         num_activation_slots=N,
         moe_layer_id_ptr=buffer_status.moe_layer_id,
         mega=model_config.mega,
@@ -2344,6 +2419,8 @@ def get_forward_plan(
             routed to each rank in this forward pass.
         buffer_status: ActivationBuffer containing the activation buffer, offsets,
             and number of tokens already saved from each rank. Modified in place.
+            Activation-saving calls require its ``model_config`` to hold the
+            static maximum geometry.
         model_config: ModelConfig containing element_size, hidden_dim,
             intermediate_dim, and other parameters needed for memory calculations.
         activation_slot_id_1: Device tensor ``[1]`` containing the
@@ -2397,6 +2474,19 @@ def get_forward_plan(
             "num_moe_layers_in_slot must be in "
             f"[1, {buffer_status.num_moe_layers}], got {_num_moe_layers_in_selected_slot}"
         )
+    # Activation-saving calls reserve maximum-T inputs for unvisited layers, so
+    # they read the buffer's static geometry rather than this call's actual T.
+    # Scratch-only planning never evaluates that lookahead.
+    remaining_input_bytes = 0
+    if not scratch_only:
+        static_model_config = buffer_status.model_config
+        assert static_model_config is not None, (
+            "ActivationBuffer.model_config must hold the static maximum geometry "
+            "before activation-saving planning"
+        )
+        remaining_input_bytes = static_model_config.saved_act_mem_size(
+            0, recompute=True
+        )
 
     if model_config.blockscaled_storage is not None:
         return _get_blockscaled_forward_plan(
@@ -2407,6 +2497,7 @@ def get_forward_plan(
             model_config,
             selection,
             _num_moe_layers_in_selected_slot,
+            remaining_input_bytes,
             inference_mode,
             scratch_only,
         )
@@ -2442,7 +2533,10 @@ def get_forward_plan(
         hidden_dim=model_config.hidden_dim,
         intermediate_dim=model_config.intermediate_dim,
         microbatch_id_ptr=selection,
-        activation_slot_bytes=buffer_status.activation_slot_bytes,
+        activation_slot_bytes=buffer_status._uniform_slot_bytes,
+        initial_buffer_offsets_ptr=buffer_status.initial_buffer_offsets,
+        activation_prefix_bytes=buffer_status._activation_prefix_bytes,
+        remaining_input_bytes=remaining_input_bytes,
         buffer_size=buffer_status.buffer.numel(),
         num_activation_slots=N,
         moe_layer_id_ptr=buffer_status.moe_layer_id,
@@ -2561,7 +2655,9 @@ def get_backward_plan(
         hidden_dim=model_config.hidden_dim,
         intermediate_dim=model_config.intermediate_dim,
         microbatch_id_ptr=forward_plan.activation_slot_id_1,
-        activation_slot_bytes=buffer_status.activation_slot_bytes,
+        activation_slot_bytes=buffer_status._uniform_slot_bytes,
+        initial_buffer_offsets_ptr=buffer_status.initial_buffer_offsets,
+        activation_prefix_bytes=buffer_status._activation_prefix_bytes,
         buffer_size=buffer_status.buffer.numel(),
         num_activation_slots=N,
         moe_layer_id_ptr=buffer_status.moe_layer_id,

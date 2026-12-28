@@ -8,6 +8,7 @@ does not inspect or modify the pipeline schedule.
 
 - [Define the framework contract](#define-the-framework-contract)
 - [Choose a slot granularity](#choose-a-slot-granularity)
+- [Give slots unequal capacities](#give-slots-unequal-capacities)
 - [Compute liveness and coloring](#compute-liveness-and-coloring)
 - [Work through an interleaved schedule](#work-through-an-interleaved-schedule)
 - [Follow runtime ordering](#follow-runtime-ordering)
@@ -97,6 +98,26 @@ Configure `num_activation_slots` to the coloring's physical slot count and
 resource assigned to one slot. For microbatch coloring, that depth is all local
 MoE layers. For stage-microbatch coloring, it is the largest local stage's
 MoE-layer count.
+
+<a id="give-slots-unequal-capacities"></a>
+## Give slots unequal capacities
+
+The framework may supply `max_moe_layers_per_activation_slot` as a tuple in
+physical-slot order. A slot's declared depth must cover every owner that its
+static assignment places there. For example, `(1, 4, 1)` gives three slots
+whose owners can contain at most one, four, and one MoE layers.
+
+The minimum or balanced-factor policy derives bytes independently for each
+limit. The same context still has one shared scratch region. An integer
+`activation_slot_bytes` applies equally to every slot; a tuple supplies exact
+per-slot requests. Use [the memory plan](memory_planner.md) for sizing and
+compare aggregate saved bytes, not only the number of colors.
+
+`context.select_activation_slot(slot, actual_depth)` validates the actual
+depth against that physical slot's limit. The framework must not reuse a slot
+until all its owner's backward consumers finish; Annex has no stage/owner ID
+registry that could detect every colliding assignment. Corresponding EP peers
+must have compatible layouts and selections for recompute agreement.
 
 <a id="compute-liveness-and-coloring"></a>
 ## Compute liveness and coloring

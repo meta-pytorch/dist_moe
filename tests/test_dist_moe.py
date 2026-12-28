@@ -541,6 +541,17 @@ class DistMoeConfigTest(unittest.TestCase):
             with self.subTest(activation_slot_bytes=value):
                 with self.assertRaises((TypeError, ValueError)):
                     dist_moe.Config(**base, activation_slot_bytes=value)
+        for field in ("max_moe_layers_per_activation_slot", "activation_slot_bytes"):
+            for value in ((), (1,), (1, True), (1, -1), (1, 1.5), [1, 1]):
+                with self.subTest(field=field, value=value):
+                    values = dict(base, num_activation_slots=2)
+                    values[field] = value
+                    with self.assertRaises((TypeError, ValueError)):
+                        dist_moe.Config(**values)
+        with self.assertRaisesRegex(ValueError, "int64"):
+            dist_moe.plan_memory(
+                dist_moe.Config(**base, activation_slot_bytes=2**63), ep_size=1
+            )
         for value in (-1.0, float("nan"), float("inf"), True):
             with self.subTest(value=value):
                 with self.assertRaises((TypeError, ValueError)):
@@ -1393,18 +1404,37 @@ class DistMoeConfigTest(unittest.TestCase):
         self.assertEqual(config.num_activation_slots, 0)
 
     def test_buffer_view_uses_exact_required_size(self) -> None:
-        """Exclude surplus backing storage from a VMM-backed activation buffer tensor view."""
-        activation_buffer = ActivationBuffer.create_from_buffer(
-            buffer=torch.empty(4096, dtype=torch.uint8),
-            ep_size=1,
-            scratch_mem_size_in_bytes=1024,
-            num_activation_slots=1,
-            num_moe_layers=1,
-            required_size_in_bytes=2048,
-        )
+        """Exclude surplus backing bytes and preserve exact unequal boundaries.
 
-        self.assertEqual(activation_buffer.buffer.numel(), 2048)
-        self.assertEqual(activation_buffer.activation_slot_bytes, 1024)
+        CPU storage checks external/VMM layout construction and reset without
+        executing a driver mapping or substituting live cursors for boundaries.
+        """
+        for capacities, depths in ((1024, 1), ((256, 768), (1, 3))):
+            count = len(depths) if isinstance(depths, tuple) else 1
+            activation_buffer = ActivationBuffer.create_from_buffer(
+                buffer=torch.empty(4096, dtype=torch.uint8),
+                ep_size=1,
+                scratch_mem_size_in_bytes=1024,
+                num_activation_slots=count,
+                num_moe_layers=depths,
+                required_size_in_bytes=2048,
+                activation_slot_bytes=capacities,
+            )
+            self.assertEqual(activation_buffer.buffer.numel(), 2048)
+            self.assertEqual(activation_buffer.activation_slot_bytes, capacities)
+            self.assertEqual(activation_buffer.scratch_region_size, 1024)
+            self.assertEqual(
+                activation_buffer.initial_buffer_offsets.tolist(),
+                [0, 256, 2048] if count == 2 else [0, 2048],
+            )
+            activation_buffer.select_activation_slot(count - 1, 1)
+            activation_buffer.buffer_offsets.add_(128)
+            activation_buffer.reset()
+            self.assertEqual(activation_buffer._num_moe_layers_in_selected_slot, 1)
+            torch.testing.assert_close(
+                activation_buffer.buffer_offsets,
+                activation_buffer.initial_buffer_offsets,
+            )
 
     def test_inference_rejects_saved_activation_storage(self) -> None:
         """Inference cannot reserve unused saved-activation storage."""
@@ -1561,7 +1591,9 @@ class DistMoeConfigTest(unittest.TestCase):
                     ),
                 )
                 vmm_plan = dist_moe.plan_memory(inference_config, ep_size=2)
-                model_config = api_impl._model_config(inference_config, ep_size=2)
+                model_config = api_impl._model_config(
+                    inference_config, num_moe_layers=1, ep_size=2
+                )
                 self.assertIsNone(vmm_plan.inference_operand_bytes)
                 self.assertEqual(
                     vmm_plan.device_scratch_bytes,
@@ -2681,6 +2713,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     num_activation_slots=1,
                     num_moe_layers=1,
                 )
+                buffer.model_config = config
                 recv = torch.tensor([128], dtype=torch.int32, device="cuda")
                 recv_per_rank = torch.tensor(
                     [128, 256], dtype=torch.int64, device="cuda"
@@ -2731,6 +2764,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     num_activation_slots=2,
                     num_moe_layers=2,
                 )
+                buffer.model_config = config
                 recv = torch.tensor([num_tokens], dtype=torch.int32, device="cuda")
                 buffer.select_activation_slot(0, 1)
                 forward = get_forward_plan(recv, recv, buffer, config)
@@ -2743,8 +2777,62 @@ class DistMoeKernelTest(unittest.TestCase):
                 self.assertEqual(buffer.buffer_offsets[0].item(), 0)
                 self.assertEqual(buffer.moe_layer_id.tolist(), [0, 0])
 
+    def test_lookahead_reserves_maximum_input_for_remaining_layers(self) -> None:
+        """A smaller forward must not spend a later larger input's capacity.
+
+        Only planner metadata is executed: a failing reservation assertion
+        stops before any GEMM can use an out-of-bounds activation offset.
+        """
+        for storage in (None, BlockscaledStorageConfig(1, 1, 32)):
+            with self.subTest(blockscaled=storage is not None):
+                maximum_tokens = 512 if storage is not None else 128
+                current_tokens = 256 if storage is not None else 48
+                maximum = ModelConfig(
+                    dtype=torch.bfloat16,
+                    hidden_dim=128 if storage is not None else 64,
+                    intermediate_dim=128 if storage is not None else 64,
+                    num_tokens=maximum_tokens,
+                    topk=1,
+                    max_imbalance_factor=1.0,
+                    num_moe_layers=2,
+                    blockscaled_storage=storage,
+                    num_local_experts=1 if storage is not None else 0,
+                    routing_m_multiple_of=128 if storage is not None else None,
+                )
+                current = dataclasses.replace(maximum, num_tokens=current_tokens)
+                saved_bytes = current.saved_act_mem_size(
+                    current_tokens, recompute=False
+                )
+                input_bytes = current.saved_act_mem_size(0, recompute=True)
+                capacity = max(
+                    2 * maximum.saved_act_mem_size(0, recompute=True),
+                    saved_bytes + input_bytes,
+                )
+                buffer = ActivationBuffer.create(
+                    total_size_in_bytes=capacity + maximum.scratch_mem_size,
+                    ep_size=1,
+                    device=torch.device("cuda"),
+                    scratch_mem_size_in_bytes=maximum.scratch_mem_size,
+                    num_activation_slots=1,
+                    num_moe_layers=2,
+                )
+                buffer.model_config = maximum
+                recv_1 = torch.tensor(
+                    [current_tokens], dtype=torch.int32, device="cuda"
+                )
+                forward = get_forward_plan(recv_1, recv_1, buffer, current)
+                self.assertTrue(
+                    forward.need_recompute.item(),
+                    "lookahead spent bytes required by the next maximum-T layer",
+                )
+                remaining = capacity - buffer.buffer_offsets[0].item()
+                self.assertGreaterEqual(
+                    remaining,
+                    maximum.saved_act_mem_size(0, recompute=True),
+                )
+
     def test_balanced_slot_factor_recomputes_only_above_its_soft_budget(self) -> None:
-        """Balanced state fits while larger routed state falls back to recompute."""
+        """One unequal slot retains state while another exceeds its soft budget."""
         for block_scaled in (None, dist_moe.BlockScaledConfig()):
             with self.subTest(block_scaled=block_scaled is not None):
                 num_tokens = 128 if block_scaled is not None else 8
@@ -2754,21 +2842,27 @@ class DistMoeKernelTest(unittest.TestCase):
                     intermediate_dim=128,
                     top_k=1,
                     num_experts=4,
-                    max_moe_layers_per_activation_slot=1,
+                    max_moe_layers_per_activation_slot=(1, 2),
+                    num_activation_slots=2,
                     device_scratch_capacity_factor=2.0,
                     activation_slot_capacity_factor=1.0,
                     block_scaled=block_scaled,
                 )
                 memory_plan = dist_moe.plan_memory(config, ep_size=2)
-                model_config = api_impl._model_config(config, ep_size=2)
+                model_config = api_impl._model_config(
+                    config, num_moe_layers=2, ep_size=2
+                )
                 buffer = ActivationBuffer.create(
                     total_size_in_bytes=memory_plan.total_device_buffer_bytes,
                     ep_size=2,
                     device=torch.device("cuda"),
                     scratch_mem_size_in_bytes=memory_plan.device_scratch_bytes,
-                    num_activation_slots=1,
-                    num_moe_layers=1,
+                    num_activation_slots=2,
+                    num_moe_layers=(1, 2),
+                    activation_slot_bytes=memory_plan.activation_slot_bytes,
                 )
+                buffer.model_config = model_config
+                buffer.select_activation_slot(1, 2)
                 balanced_rows = model_config._max_recv_tokens(1.0)
                 larger_rows = model_config._max_recv_tokens(2.0)
 
@@ -2786,7 +2880,8 @@ class DistMoeKernelTest(unittest.TestCase):
                 )
                 self.assertFalse(balanced_plan.need_recompute.item())
 
-                buffer.reset()
+                saved_peer_bytes = buffer.saved_activation_bytes_per_rank[2:].clone()
+                buffer.select_activation_slot(0, 1)
                 larger = torch.tensor([larger_rows], dtype=torch.int32, device="cuda")
                 larger_per_rank = torch.tensor(
                     [larger_rows, 0], dtype=torch.int64, device="cuda"
@@ -2798,6 +2893,9 @@ class DistMoeKernelTest(unittest.TestCase):
                     model_config,
                 )
                 self.assertTrue(larger_plan.need_recompute.item())
+                torch.testing.assert_close(
+                    buffer.saved_activation_bytes_per_rank[2:], saved_peer_bytes
+                )
 
     def test_prepared_mxfp8_weight_refill_is_allocation_stable(self) -> None:
         """Refill preserves storage addresses and exact quantized operands."""
@@ -3058,8 +3156,9 @@ class DistMoeKernelTest(unittest.TestCase):
         num_tokens: int = 8,
         hidden_dim: int = 256,
         intermediate_dim: int = 256,
-        max_moe_layers_per_activation_slot: int = 1,
+        max_moe_layers_per_activation_slot: int | tuple[int, ...] = 1,
         num_activation_slots: int = 1,
+        activation_slot_capacity_factor: float | None = 1.0,
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
@@ -3078,6 +3177,7 @@ class DistMoeKernelTest(unittest.TestCase):
             intermediate_dim: Expert hidden width.
             max_moe_layers_per_activation_slot: Sequential MoE layers sharing one slot.
             num_activation_slots: Number of independent activation slots.
+            activation_slot_capacity_factor: Saved-state policy for training.
             activation: SwiGLU variant used by the expert MLP.
             swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
             swiglu_limit: Preactivation bound for clamped SwiGLU.
@@ -3140,7 +3240,9 @@ class DistMoeKernelTest(unittest.TestCase):
                 num_experts=num_experts,
                 max_moe_layers_per_activation_slot=max_moe_layers_per_activation_slot,
                 device_scratch_capacity_factor=1.0,
-                activation_slot_capacity_factor=(None if inference else 1.0),
+                activation_slot_capacity_factor=(
+                    None if inference else activation_slot_capacity_factor
+                ),
                 num_activation_slots=0 if inference else num_activation_slots,
                 block_scaled=block_scaled,
                 activation=activation,
@@ -4805,6 +4907,7 @@ class DistMoeKernelTest(unittest.TestCase):
             with self.subTest(name=name):
                 context, case_a, _, w13, w2 = self._create_case(
                     num_activation_slots=2,
+                    max_moe_layers_per_activation_slot=(1, 2),
                     inference=False,
                     block_scaled=block_scaled,
                     activation=activation,
@@ -4902,6 +5005,174 @@ class DistMoeKernelTest(unittest.TestCase):
                     )
                 self.assertIn(forward_op, effectful_ops)
                 self._assert_planner_reset(context.activation_buffer)
+
+    def test_unequal_slots_preserve_interleaved_owners_and_graph_replay(self) -> None:
+        """Unequal owners unwind out of global LIFO order and reuse a slot.
+
+        One joint forward/backward function validates saved and recomputed
+        operands against uniform layouts in eager, make_fx and CUDA replay.
+        Each owner derives distinct inputs, routes and scores, so a backward
+        that read another live slot's saved state would change its gradients.
+        Every output and input/weight/score gradient must be exactly equal.
+        """
+        policies = (
+            None,
+            dist_moe.BlockScaledConfig(),
+            dist_moe.BlockScaledConfig(pipeline="mega"),
+        )
+        for policy in policies:
+            for factor in (None, 1.0):
+                with self.subTest(policy=policy, factor=factor):
+                    context, case, alternate_case, w13_EFD, w2_EDF = self._create_case(
+                        max_moe_layers_per_activation_slot=(1, 2, 1),
+                        num_activation_slots=3,
+                        activation_slot_capacity_factor=factor,
+                        inference=False,
+                        block_scaled=policy,
+                    )
+                    uniform = dist_moe.create_context(
+                        group=dist.group.WORLD,
+                        config=dataclasses.replace(
+                            context.config, max_moe_layers_per_activation_slot=2
+                        ),
+                    )
+                    self.addCleanup(uniform.close)
+                    x_TD, ids_TK, scores_TK = case
+                    alternate_ids_TK = alternate_case[1]
+                    inputs = tuple(
+                        tensor.detach().clone().requires_grad_()
+                        for tensor in (x_TD, scores_TK, w13_EFD, w2_EDF)
+                    )
+                    grad_TD = torch.randn_like(x_TD)
+
+                    def run(
+                        input_TD: torch.Tensor,
+                        input_scores_TK: torch.Tensor,
+                        weight13_EFD: torch.Tensor,
+                        weight2_EDF: torch.Tensor,
+                        *,
+                        owner: dist_moe.Context,
+                        expert_ids_TK: torch.Tensor = ids_TK,
+                        other_ids_TK: torch.Tensor = alternate_ids_TK,
+                        output_grad_TD: torch.Tensor = grad_TD,
+                    ) -> tuple[torch.Tensor, ...]:
+                        """Finish B before C, reuse B's slot, then pop A last."""
+                        values = (input_TD, input_scores_TK, weight13_EFD, weight2_EDF)
+
+                        def forward(
+                            slot: int,
+                            depth: int,
+                            owner_TD: torch.Tensor,
+                            owner_ids_TK: torch.Tensor,
+                            owner_scores_TK: torch.Tensor,
+                        ) -> torch.Tensor:
+                            """Run the fixed layers assigned to one live owner."""
+                            owner.select_activation_slot(slot, depth)
+                            output_TD = owner_TD
+                            for _ in range(depth):
+                                output_TD = dist_moe.routed_experts(
+                                    output_TD,
+                                    owner_ids_TK,
+                                    owner_scores_TK,
+                                    weight13_EFD,
+                                    weight2_EDF,
+                                    owner,
+                                )
+                            return output_TD
+
+                        # Token permutations keep each owner's routing balanced.
+                        a_TD = forward(0, 1, input_TD, expert_ids_TK, input_scores_TK)
+                        b_TD = forward(
+                            1,
+                            2,
+                            input_TD.flip(0),
+                            other_ids_TK,
+                            input_scores_TK.flip(0),
+                        )
+                        c_TD = forward(
+                            2,
+                            1,
+                            -input_TD,
+                            other_ids_TK.flip(0),
+                            input_scores_TK.flip(1),
+                        )
+                        gb = torch.autograd.grad(b_TD, values, output_grad_TD)
+                        d_TD = forward(
+                            1,
+                            2,
+                            input_TD.roll(1, 0),
+                            expert_ids_TK.flip(0),
+                            input_scores_TK.roll(1, 0),
+                        )
+                        gc = torch.autograd.grad(c_TD, values, output_grad_TD)
+                        gd = torch.autograd.grad(d_TD, values, output_grad_TD)
+                        ga = torch.autograd.grad(a_TD, values, output_grad_TD)
+                        gradients = tuple(
+                            b + c + d + a
+                            for b, c, d, a in zip(gb, gc, gd, ga, strict=True)
+                        )
+                        # Retaining completed autograd graphs would keep default-
+                        # stream AccumulateGrad nodes alive across side-stream capture.
+                        return tuple(
+                            value.detach()
+                            for value in (a_TD, b_TD, c_TD, d_TD, *gradients)
+                        )
+
+                    joint = partial(run, owner=context)
+                    # Warmup and capture share a stream, including any autograd
+                    # nodes retained by tracing in the selected PyTorch version.
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(stream):
+                        expected = run(*inputs, owner=uniform)
+                        actual = joint(*inputs)
+                        for value, reference in zip(actual, expected, strict=True):
+                            torch.testing.assert_close(value, reference, rtol=0, atol=0)
+                        self._assert_planner_reset(context.activation_buffer)
+                        traced = make_fx(joint)(*inputs)
+                        forward_op = (
+                            torch.ops.dist_moe.bf16_forward.default
+                            if policy is None
+                            else torch.ops.dist_moe.block_scaled_forward.default
+                        )
+                        self.assertIn(
+                            forward_op, {node.target for node in traced.graph.nodes}
+                        )
+                        for value, reference in zip(
+                            traced(*inputs), expected, strict=True
+                        ):
+                            torch.testing.assert_close(value, reference, rtol=0, atol=0)
+                        self._assert_planner_reset(context.activation_buffer)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=stream):
+                            captured = joint(*inputs)
+                        with torch.no_grad():
+                            inputs[0].mul_(0.5)
+                        expected = run(*inputs, owner=uniform)
+                        graph.replay()
+                        stream.synchronize()
+                        for result in (captured, traced(*inputs)):
+                            for value, reference in zip(result, expected, strict=True):
+                                torch.testing.assert_close(
+                                    value, reference, rtol=0, atol=0
+                                )
+                        self._assert_planner_reset(context.activation_buffer)
+                    torch.cuda.current_stream().wait_stream(stream)
+                    self.assertEqual(
+                        context.memory_plan.device_scratch_bytes,
+                        uniform.memory_plan.device_scratch_bytes,
+                    )
+                    self.assertLess(
+                        context.memory_plan.total_activation_bytes,
+                        uniform.memory_plan.total_activation_bytes,
+                    )
+                    with self.assertRaisesRegex(ValueError, "slot 0"):
+                        context.select_activation_slot(0, 2)
+                    with torch.no_grad():
+                        dist_moe.routed_experts(
+                            inputs[0], ids_TK, inputs[1], inputs[2], inputs[3], context
+                        )
+                    self._assert_planner_reset(context.activation_buffer)
 
     def test_clip_statistics_survive_activation_checkpointing(self) -> None:
         """Checkpoint recomputation preserves output, gradients, and counters."""
@@ -6411,6 +6682,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
         weight_block_size: Literal["1x32", "32x32"] | None = None,
         skewed_routing: bool = False,
         device_scratch_capacity_factor: float = 1.0,
+        slot_depths: tuple[int, ...] | None = None,
     ) -> None:
         """Run one precision through real peer dispatch and combine paths.
 
@@ -6442,6 +6714,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 receive-capacity length, below the topology worst case.
             device_scratch_capacity_factor: Receive capacity relative to
                 balanced routing.
+            slot_depths: Optional heterogeneous physical-slot limits.
         """
         rank = dist.get_rank()
         device = torch.device("cuda", rank)
@@ -6546,7 +6819,10 @@ class DistMoeTwoRankTest(unittest.TestCase):
             "intermediate_dim": intermediate_dim,
             "top_k": top_k,
             "num_experts": num_experts,
-            "max_moe_layers_per_activation_slot": 1,
+            "max_moe_layers_per_activation_slot": 1
+            if slot_depths is None
+            else slot_depths,
+            "num_activation_slots": 1 if slot_depths is None else len(slot_depths),
             "activation": activation,
             "swiglu_alpha": swiglu_alpha,
             "swiglu_limit": swiglu_limit,
@@ -6573,6 +6849,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
             device=device,
         )
         try:
+            if slot_depths is not None:
+                context.select_activation_slot(len(slot_depths) - 1, 1)
             call_w13 = w13.view(-1, hidden_dim) if flattened_weights else w13
             call_w2 = w2.view(-1, intermediate_dim) if flattened_weights else w2
             if prepared_weights:
@@ -6707,6 +6985,17 @@ class DistMoeTwoRankTest(unittest.TestCase):
 
             actual.backward(grad_output)
             reference.backward(global_grad_output)
+            if slot_depths is not None:
+                torch.testing.assert_close(
+                    context.activation_buffer.buffer_offsets,
+                    context.activation_buffer.initial_buffer_offsets,
+                    rtol=0,
+                    atol=0,
+                )
+                self.assertEqual(
+                    torch.count_nonzero(context.activation_buffer.moe_layer_id).item(),
+                    0,
+                )
             reference_grads = (
                 global_x.grad,
                 global_scores.grad,
@@ -6843,7 +7132,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
         A bitwise repeat proves context reuse across real peer dispatch and
         combine without involving VMM.
         """
-        self._run_two_rank_numerics(None, repeat_execution=True)
+        self._run_two_rank_numerics(None, repeat_execution=True, slot_depths=(1, 2))
 
     @with_comms
     def test_bounded_token_shape_exercises_peer_paths(self) -> None:

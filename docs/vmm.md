@@ -20,7 +20,7 @@ device-only path. There are no VMM-specific kernel branches.
 <a id="size-logical-scratch-capacity"></a>
 ## Size logical scratch capacity
 
-For the fixed `T` local input tokens and top-k `K`, balanced routing receives
+For the maximum configured `T` local input tokens and top-k `K`, balanced routing receives
 `T * K` rows per rank. Two independent factors bound scratch:
 
 ```text
@@ -69,8 +69,10 @@ count read.
 Without VMM, both saved activations and the complete scratch range reside in
 device HBM.
 
-The logical activation boundary is
-`num_activation_slots * activation_slot_bytes`. CUDA requires each physical
+The logical activation boundary is the sum of the selected slot capacities.
+For uniform scalar configuration this is `num_activation_slots *
+activation_slot_bytes`; unequal tuples retain the same one-prefix layout.
+CUDA requires each physical
 mapping to use the device allocation granularity, and the PyTorch allocator may
 reserve a larger block for a small request. `dist_moe.plan_memory(..., device=device)`
 resolves those physical sections and reports:

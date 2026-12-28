@@ -43,7 +43,7 @@ total_scratch_capacity_rows = topology-aware padded rows at VMM imbalance factor
 minimum activation slot = mandatory inputs for every layer sharing the slot
 balanced full-save slot = all eligible state at balanced routing
 maximum useful slot = all eligible state within total executable scratch capacity
-total device buffer = slot count * selected slot bytes + one device scratch frame
+total device buffer = sum of selected slot bytes + one device scratch frame
 ```
 
 These values describe allocation capacity, not mandatory per-call work. Each
@@ -139,9 +139,36 @@ Each activation slot grows toward higher addresses and has the effective
 `activation_slot_bytes` reported by `MemoryPlan`. The public byte request does
 not expose an alignment requirement; planning rounds it upward internally.
 Aggregate activation storage is exactly `num_activation_slots *
-activation_slot_bytes`, so no division remainder exists. Scratch grows toward
+activation_slot_bytes` for a scalar layout, or the sum of the per-slot tuple.
+No total budget is divided or redistributed. Scratch grows toward
 lower addresses and is shared because pipeline execution runs one local stage
 action at a time.
+
+### Unequal capacities
+
+`max_moe_layers_per_activation_slot` accepts either one limit for every slot or
+one limit per physical slot. The byte-budget field also accepts a scalar or
+tuple. Both tuples must have exactly `num_activation_slots` entries.
+
+For a slot with layer limit `d`, planning derives the minimum as `d * p` and
+balanced full-save size as `d * b`, where `p` and `b` are the existing
+backend-specific per-layer requirements. The capacity factor selects:
+
+```text
+minimum + factor * (balanced_full_save - minimum)
+```
+
+Private alignment is applied independently to each result. With layer limits
+`(1, 4, 1)` and factor `1.0`, slots reserve `(b, 4*b, b)` rather than three
+copies of `4*b`. Scratch and routing capacity do not increase with layer depth.
+An exact scalar byte request is never weighted by depth: it still applies to
+all slots. Use an exact byte tuple to choose different expert budgets.
+
+Scalar configuration retains scalar `MemoryPlan` fields. If either slot input
+is a tuple, the minimum, balanced full-save, maximum-useful and selected slot
+byte fields are tuples in physical-slot order. Totals remain integers;
+`plan.explain()` reports the per-slot depths and budgets in a compact table.
+The executable [planning example](../examples/memory_planning.py) shows this setup.
 
 The planner state is stored in small device tensors:
 
@@ -154,6 +181,12 @@ The planner state is stored in small device tensors:
 - `activation_slot_ids_S[S]`: immutable device scalars for every physical slot;
 - `activation_slot_id_1`: the current one-element selector view supplied to the
   next forward.
+
+The immutable reset snapshot already stores every slot's initial start plus
+scratch end. Unequal planners read slot starts from that snapshot, not from
+the mutable cursors. The last slot ends at the sum of slot capacities; the
+snapshot's final entry is scratch end and must not be used as its upper bound.
+No separate device layout table or per-call selection copy is allocated.
 
 The selected slot's MoE-layer depth is a static host integer. A pipeline stage
 has fixed local layer ownership, so tracing specializes that value while each
@@ -175,6 +208,9 @@ Forward always reserves enough activation space for the input needed to replay
 the layer. The device planner then asks whether retaining the remaining
 intermediates would leave enough space for the unvisited layers in the selected
 slot. It writes `need_recompute` and all forward offsets on device.
+Space reserved for unvisited inputs uses the maximum configured T, while
+current values use actual T. A smaller invocation cannot spend capacity needed
+by a later maximum-T layer sharing the slot.
 
 - If space is available, forward retains the WGRAD operands and other required
   intermediates in the activation slot.
