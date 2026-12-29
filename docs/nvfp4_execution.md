@@ -1,11 +1,121 @@
-# NVFP4 Inference Execution
+# NVFP4 Execution
 
 This guide follows one NVFP4 Dist-MoE invocation from weight preparation to
 the returned BF16 output. For the numeric format, scale swizzle, and warp-level
 MMA design, see [`nvfp4_kernel_design.md`](nvfp4_kernel_design.md).
 
-NVFP4 uses only forward propagation (**FPROP**). It has no input-gradient
-(**DGRAD**) or weight-gradient (**WGRAD**) path in this release.
+The inference path uses forward propagation (**FPROP**) only. A staged training
+prototype also implements input gradients (**DGRAD**) and weight gradients
+(**WGRAD**) as described below. The remainder of this guide describes inference.
+
+<a id="training-prototype"></a>
+## Training prototype
+
+Use `Config(inference=False)` (the default) with
+`BlockScaledConfig(format=BlockScaledFormat.NVFP4, pipeline="staged")` and
+ordinary BF16 weights. The existing `examples/mxfp8_training.py` call structure
+applies with the format changed to NVFP4. Prepared training weights are also
+available using `prepare_block_scaled_weight(..., inference=False)`; callers
+must reprepare after weight updates. Inference-prepared weights lack DGRAD
+operands and cannot be used for training.
+
+The numerical recipe is ported from TorchAO commit
+`82c6889c4a33041a7023467746b6a91da3e691d1`:
+
+- per-expert activation and post-RHT amax reductions;
+- nearest-rounded raw row operands for forward, and RHT column operands saved
+  for WGRAD;
+- nearest-rounded 16x16 weight quantization with both packed orientations;
+- stochastic rounding of raw-row and RHT-column output gradients; and
+- the fixed default 16-element sign vector from the source implementation.
+
+Stochastic rounding uses Philox key 0 for columns, key 1 for rows, and fresh
+32-bit offsets drawn from the default CUDA generator. The grouped quantizer
+reads the offsets directly and supplies the keys. CUDA graph replay advances
+those offsets. Dist_moe supplies the FP4 CuTe kernels and their runtime.
+
+The training weight quantizer emits the direct `amax / 2688` FP32
+dequantization factor alongside both packed orientations. When both W13 and W2
+are native BF16 tensors, one launch scans both weights into disjoint partial
+maxima. Compatible weights share one packing launch. Each CTA selects a
+weight, reduces its partial maxima in shared memory, and packs tiles using
+that weight's descriptors. Prepared weights
+retain that factor. `global_scale` stores its rounded reciprocal
+for inspection; computing another reciprocal can differ by one ulp and must not
+replace the retained factor. Inference preparation instead constructs
+`global_scale_inv` directly from its quantization global scale.
+
+The staged producers publish BF16 dispatch rows. A fused Triton gather reads
+peers, writes the temporary BF16 quantizer input, and computes both per-expert
+raw and post-RHT amax values in the same input pass. Null peer pointers produce
+zeros in valid padding. The RHT uses the retained BF16 sign matrix, FP32 dot
+accumulation, and BF16 rounding before amax. NaNs propagate through reductions
+and unsigned atomic max, matching the retained CuTe amax path. Small capacities
+use 16-token CTAs; capacities of at least 8192 rows amortize MMA setup and atomic
+reductions over 128-token expert-aligned CTAs. Expert row boundaries remain
+128-aligned in either schedule.
+
+SwiGLU reads its forward input and both backward inputs directly from
+GPU-selected planner offsets. W13 DGRAD launches SwiGLU backward in the same
+grid as descriptor setup. The SwiGLU CTAs use the original expert counts and
+write BF16 gradients for the subsequent CuTe amax and quantization passes.
+Both preparation paths retain the full-expert amax dependency before
+quantization.
+
+GEMM descriptor setup runs before amax and also writes expert end offsets and
+zeros both amax accumulators. RHT quantization writes the FP32 factors along
+with the packed GPU-planned row and retained column bundles. FPROP and DGRAD
+read one FP32 activation factor per expert in the GEMM epilogue.
+For combine FPROP/DGRAD, GEMM epilogues scatter their already-converted BF16
+shared-memory tiles directly through peer row pointers, skipping null pointers.
+Descriptor setup derives the missing local output from the peer-scatter mode.
+The epilogue gathers logical feature vectors independently of shared-memory
+layout; no local GEMM output write or standalone scatter kernel is needed.
+The existing peer publication barrier still orders consumption of these writes.
+When recomputation is disabled, preparation, SwiGLU, quantization, and GEMM
+check the device flag before consuming their operands. The kernels use the
+original expert counts and offsets when recomputation is enabled. The planner
+retains column operands and their per-expert FP32 factors, or conditionally
+rebuilds them during backward.
+
+TorchAO concatenates independently swizzled expert column-scale buffers;
+dist_moe WGRAD uses a whole-matrix swizzle with K-direction expert prefixes.
+The planned quantizer specialization emits that layout directly in its stores,
+with packed FP4 feature strides based on live received tokens. The standalone
+quantizer retains its original output layout for numerical reference. Returned
+planned-path tensors are descriptor-only arena views; GEMM consumers resolve
+their actual GPU offsets. WGRAD descriptor setup multiplies the two retained
+FP32 factors per expert. The GEMM epilogue applies the product before output
+conversion.
+
+Initial scope is plain SwiGLU, automatic GEMM configurations,
+hidden/intermediate dimensions divisible by 256, hidden dimension at
+most 16384, and intermediate dimension at most 8192. Mega training, VMM training,
+and caller-supplied kernel overrides are rejected.
+
+Validation includes native scaled-grouped-GEMM comparisons for forward, DGRAD
+and WGRAD with nearest/stochastic rounding, unequal and empty expert sizes,
+and unused allocation capacity. Direct stores are checked byte-for-byte against
+the standalone quantizer, with canaries protecting unwritten storage and
+unallocated column slots. Real two-rank tests cover both saved and
+recomputed activations, forward/backward, CUDA graph replay, advancing
+stochastic rounding, and routing changes that empty a rank. Existing NVFP4
+inference and MXFP8 staged/Mega training regressions are also exercised.
+
+Larger two-rank runs use four total experts, top-2 routing, and hidden and
+intermediate dimensions of 8192 with 1024 and 8192 tokens per rank. They check
+exact eager/replay forward agreement, finite gradients, and advancing stochastic
+rounding. Initial CUDA-graph timings cover the complete distributed expert
+forward/backward, excluding the optimizer, and include the prototype's separate
+preparation passes. They are a baseline, not evidence of a speedup over BF16 or
+MXFP8. Training convergence remains unvalidated.
+
+Run the focused tests on a supported two-GPU worker:
+
+```bash
+python -m pytest -q tests/test_nvfp4_training.py
+```
+
 
 ## Outline
 
@@ -22,7 +132,7 @@ NVFP4 uses only forward propagation (**FPROP**). It has no input-gradient
 <a id="public-contract"></a>
 ## Public contract
 
-NVFP4 is an inference-only mode. Expert ID `-1` marks an inactive route: it is
+NVFP4 inference uses an inference-only context. Expert ID `-1` marks an inactive route: it is
 absent from communication and expert kernels, and final reduction masks the
 unwritten combine slot so an all-padding token produces an exact zero output
 row. The following fragment assumes the imports,

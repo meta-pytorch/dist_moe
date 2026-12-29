@@ -56,6 +56,7 @@ from .blockscaled_grouped_gemm import (
     _make_launch_tensor_bundle,
     _make_pointer_stride_args,
     _parse_blockscaled_problem,
+    _resolve_combine_descriptor_tensor,
     _resolve_output_tensor,
     _set_situ_glu_config,
     _set_swiglu_clamp_config,
@@ -241,53 +242,6 @@ def _maybe_slice_output(output: torch.Tensor, num_output_tokens: int | None):
             f"cannot slice to num_output_tokens={num_output_tokens}"
         )
     return output[:num_output_tokens]
-
-
-def _resolve_combine_descriptor_tensor(
-    *,
-    c: torch.Tensor | None,
-    c_shape: tuple[int, ...],
-    out_dtype: torch.dtype | None,
-    device: torch.device,
-    problem_type: int,
-    config: dict,
-) -> tuple[torch.Tensor, torch.dtype]:
-    """Return the C tensor used only for CuTe epilogue descriptor metadata.
-
-    Fused COMBINE scatters directly to peer buffers and never stores to C.
-    The tensor is still needed to build the C-layout/TMA objects that drive
-    accumulator partitioning, so the default path allocates one row tile of
-    descriptor scratch instead of a full GM x N output.
-    """
-    if c is not None:
-        return _resolve_output_tensor(
-            c=c,
-            c_shape=c_shape,
-            out_dtype=out_dtype,
-            device=device,
-            problem_type=problem_type,
-            output_accum=False,
-        )
-    if len(c_shape) != 2:
-        raise ValueError(f"fused COMBINE expects a 2D C shape, got {c_shape}")
-    if out_dtype is None:
-        out_dtype = torch.bfloat16
-    if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        raise NotImplementedError(f"out_dtype={out_dtype} not supported.")
-    if out_dtype == torch.float32:
-        raise NotImplementedError("float32 output is only supported for WGRAD.")
-
-    row_tile = int(
-        config["BLOCK_SIZE_N"]
-        if config.get("SWAP_AB", False)
-        else config["BLOCK_SIZE_M"]
-    )
-    scratch_rows = max(1, min(int(c_shape[0]), row_tile))
-    return torch.empty(
-        (scratch_rows, int(c_shape[1])),
-        dtype=out_dtype,
-        device=device,
-    ), out_dtype
 
 
 _DIST_BLOCKSCALED_KERNEL_CACHE: dict[tuple, DistBlockScaledGroupedGemmKernel] = {}

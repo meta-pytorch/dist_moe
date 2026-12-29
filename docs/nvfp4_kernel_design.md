@@ -21,10 +21,13 @@ scratch bounds; this guide explains the kernel views inside that allocation.
 <a id="supported-surface"></a>
 ## Supported surface
 
-NVFP4 is inference-only.
+This guide describes NVFP4 inference. The staged training prototype and its
+additional quantization/layout boundaries are documented in
+[NVFP4 execution](nvfp4_execution.md#training-prototype).
+
+For inference,
 `dist_moe.BlockScaledConfig(format=dist_moe.BlockScaledFormat.NVFP4)` requires
-`dist_moe.Config(inference=True)`. Autograd, WGRAD, DGRAD, and training
-recomputation are rejected.
+`dist_moe.Config(inference=True)`. Autograd is rejected by inference contexts.
 
 The format stores:
 

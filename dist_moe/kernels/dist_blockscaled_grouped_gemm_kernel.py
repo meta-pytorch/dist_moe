@@ -30,6 +30,7 @@ from ._quant_packing import _pack_fp4_e2m1_xn_to_u32_rn
 from ._swiglu_quant import _load_swiglu_fwd_nvfp4_block
 from .activation_buffer import _FP4_FORMAT_NAMES
 from .blockscaled_gemm_tiles import _stage_a_global_scale_inv
+from .blockscaled_scatter import scatter_blockscaled_epilogue
 from .blockscaled_grouped_gemm import NVFP4
 from .blockscaled_grouped_gemm_kernel import (
     _BLOCKSCALED_TENSORMAP_STAGING_INT64S,
@@ -57,7 +58,6 @@ from .dispatch_quant import (
     _dispatch_quant_tma_per_tile_wait,
     _dispatch_quantize_tile,
     _load_group_global_scale_inv,
-    _make_u32x4_vector_type,
     _mega_forward_wait_h1_tile,
 )
 from .dist_blockscaled_entrypoints import (
@@ -1468,104 +1468,31 @@ class DistBlockScaledGroupedGemmKernel(BlockScaledGroupedGemmKernel):
         elem_size_bytes_c: cutlass.Constexpr[int],
         cluster_cta_rank: cutlass.Int32,
     ) -> None:
-        """Scatter one staged epilogue subtile through the row pointer table.
-
-        Output columns (hidden) are the contiguous SMEM axis, stored as
-        16-byte vectors.
-        """
-        EPILOGUE_M: cutlass.Constexpr[int] = cute.size(sC.shape, mode=[0])
-        EPILOGUE_N: cutlass.Constexpr[int] = cute.size(sC.shape, mode=[1])
-        ATOM_M: cutlass.Constexpr[int] = self.BLOCK_SIZE_M // NUM_MMA_ATOMS_M
-        ATOM_CTA_M: cutlass.Constexpr[int] = ATOM_M // self.NUM_CTAS
-        N_ATOM_SPAN: cutlass.Constexpr[int] = self.BLOCK_SIZE_N // NUM_MMA_ATOMS_N
-        # One 128-bit (16-byte) store per lane -> elements per vector chunk.
-        ELEMS_PER_VEC: cutlass.Constexpr[int] = 16 // elem_size_bytes_c
-
-        # Hidden is the contiguous (16-byte-vectorized) axis; SWAP_AB makes it
-        # kernel-M, otherwise kernel-N. Token is the other axis.
-        if cutlass.const_expr(self.SWAP_AB):
-            TOKEN_DIM: cutlass.Constexpr[int] = EPILOGUE_N
-            HIDDEN_DIM: cutlass.Constexpr[int] = EPILOGUE_M
-        else:
-            TOKEN_DIM: cutlass.Constexpr[int] = EPILOGUE_M
-            HIDDEN_DIM: cutlass.Constexpr[int] = EPILOGUE_N
-
-        CHUNKS_PER_ROW: cutlass.Constexpr[int] = HIDDEN_DIM // ELEMS_PER_VEC
-        if cutlass.const_expr(CHUNKS_PER_ROW > self.EPILOG_WG_THREADS):
-            raise ValueError(
-                "fused combine epilogue has more 16-byte chunks per row "
-                "than epilogue threads"
-            )
-        ROWS_PER_PASS: cutlass.Constexpr[int] = self.EPILOG_WG_THREADS // CHUNKS_PER_ROW
-        if cutlass.const_expr(TOKEN_DIM % ROWS_PER_PASS != 0):
-            raise ValueError(
-                "fused combine scatter requires TOKEN_DIM to be a multiple of "
-                "ROWS_PER_PASS"
-            )
-        NUM_ROW_PASSES: cutlass.Constexpr[int] = TOKEN_DIM // ROWS_PER_PASS
-        chunk = tidx % CHUNKS_PER_ROW
-        token_lane = tidx // CHUNKS_PER_ROW
-        local_hidden = chunk * cutlass.Int32(ELEMS_PER_VEC)
-
-        for row_pass in cutlass.range_constexpr(NUM_ROW_PASSES):
-            local_token = token_lane + cutlass.Int32(row_pass * ROWS_PER_PASS)
-            # Map the (token, hidden) lane to kernel (M, N) locals, then to
-            # global coords with the fixed per-axis formulas.
-            if cutlass.const_expr(self.SWAP_AB):
-                m_local = local_hidden
-                n_local = local_token
-            else:
-                m_local = local_token
-                n_local = local_hidden
-            m_global = (
-                tile_m_idx * cutlass.Int32(self.BLOCK_SIZE_M)
-                + cutlass.Int32(mma_m_idx * ATOM_M)
-                + cluster_cta_rank * cutlass.Int32(ATOM_CTA_M)
-                + m_local
-            )
-            n_global = (
-                tile_n_idx * cutlass.Int32(self.BLOCK_SIZE_N)
-                + cutlass.Int32(mma_n_idx * N_ATOM_SPAN)
-                + cutlass.Int32(subtile_idx * EPILOGUE_N)
-                + n_local
-            )
-            if cutlass.const_expr(self.SWAP_AB):
-                hidden_global = m_global
-                hidden_limit = m_size
-            else:
-                hidden_global = n_global
-                hidden_limit = n_size
-
-            chunk_in_bounds = cutlass.Boolean(True)
-            if cutlass.const_expr(not self.combine_full_hidden_tiles):
-                chunk_in_bounds = (
-                    hidden_global + cutlass.Int32(ELEMS_PER_VEC) <= hidden_limit
-                )
-            if chunk_in_bounds:
-                peer_base_i64 = cute.arch.load(
-                    scatter_ptr_smem_ptr + local_token,
-                    cutlass.Int64,
-                    ss="cta",
-                )
-                if peer_base_i64 != cutlass.Int64(0):
-                    # Explicit 128-bit SMEM->GMEM output scatter store.
-                    ptr_vec = cute.recast_ptr(
-                        sC.iterator
-                        + cute.crd2idx(
-                            (m_local, n_local, cutlass.Int32(0)),
-                            sC.layout,
-                        ),
-                        dtype=cutlass.Uint32,
-                    )
-                    vec = cute.arch.load(ptr_vec, _make_u32x4_vector_type(), ss="cta")
-                    dst_addr = peer_base_i64 + cutlass.Int64(
-                        hidden_global
-                    ) * cutlass.Int64(elem_size_bytes_c)
-                    cute.arch.store(
-                        cute.make_ptr(cutlass.Uint32, dst_addr, cute.AddressSpace.gmem),
-                        vec,
-                        cop="cg",
-                    )
+        """Scatter a contiguous stage through the existing cached peer pointers."""
+        scatter_blockscaled_epilogue(
+            tidx,
+            sC[(None, None, 0)],
+            scatter_ptr_smem_ptr,
+            tile_m_idx,
+            tile_n_idx,
+            mma_m_idx,
+            mma_n_idx,
+            subtile_idx,
+            NUM_MMA_ATOMS_M,
+            NUM_MMA_ATOMS_N,
+            cm_start,
+            m_size,
+            n_size,
+            elem_size_bytes_c,
+            cluster_cta_rank,
+            block_size_m=self.BLOCK_SIZE_M,
+            block_size_n=self.BLOCK_SIZE_N,
+            num_ctas=self.NUM_CTAS,
+            epilogue_threads=self.EPILOG_WG_THREADS,
+            swap_ab=self.SWAP_AB,
+            cached_rows=True,
+            full_hidden_tiles=self.combine_full_hidden_tiles,
+        )
 
     @cute.jit
     def _combine_epilog_load_scatter_ptrs(

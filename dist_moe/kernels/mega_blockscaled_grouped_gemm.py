@@ -784,7 +784,7 @@ def _make_mega_two_gemm_kernel_args(  # noqa: C901
     use_global_scale_inv = format is NVFP4
     if has_global_scale_inv != use_global_scale_inv:
         raise ValueError(
-            "NVFP4 mega bprop requires both weight global scales and the "
+            "NVFP4 Mega requires both weight global scales and the "
             "NVFP4 reciprocal LUT; non-NVFP4 formats must not provide them"
         )
     dgrad_b_global_scale_inv_ptr = (
@@ -1060,7 +1060,7 @@ def _cute_mega_blockscaled_grouped_gemm_dispatch_bprop(  # noqa: C901
     if w.dim() != 3:
         raise ValueError(f"w must be 3D, got shape={tuple(w.shape)}")
     _, n_storage, k = w.shape
-    n = n_storage * 2 if format in (NVFP4, MXFP4) else n_storage
+    n = n_storage * 2 if format is MXFP4 else n_storage
     rows = int(gather_ptrs.numel()) if num_out_tokens is None else int(num_out_tokens)
     if rows % format.sf_vec_size != 0:
         raise ValueError(
@@ -1378,6 +1378,8 @@ def mega_blockscaled_grouped_gemm_dgrad_wgrad_dispatch(
     With `activation_buffer`, activation-backed return tensors are shape-only
     aliases at buffer offset zero; consume results through `activation_offsets`.
     """
+    if format is NVFP4:
+        raise NotImplementedError("NVFP4 training requires the staged pipeline")
     try:
         return _cute_mega_blockscaled_grouped_gemm_dispatch_bprop(
             dy=dy,
@@ -1785,6 +1787,8 @@ def mega_blockscaled_grouped_gemm_dgrad_wgrad_swiglu_bwd_combine(
     With `activation_buffer`, activation-backed return tensors are shape-only
     aliases at buffer offset zero; consume results through `activation_offsets`.
     """
+    if format is NVFP4:
+        raise NotImplementedError("NVFP4 training requires the staged pipeline")
     try:
         return _cute_mega_blockscaled_grouped_gemm_combine_bprop(
             grad_h2=grad_h2,

@@ -1014,6 +1014,8 @@ def _prepare_blockscaled_problem_tensormaps(  # noqa: C901
     borrow_sfa_base: cutlass.Int64 = 0,
     borrow_sfa_row_bytes: cutlass.Int64 = 0,
     tensormap_warp_id: cutlass.Constexpr[int] = 0,
+    nvfp4_metadata: tuple[cute.Tensor, cute.Tensor, cute.Tensor] | None = None,
+    nvfp4_wgrad_factors_ptr: cutlass.Int64 | None = None,
 ):
     # With `ring_b_rows`, the activation (B/SFB) operand lives in a
     # schedule-position ring shared by every group: descriptors carry the
@@ -1043,6 +1045,12 @@ def _prepare_blockscaled_problem_tensormaps(  # noqa: C901
     k_whole = K
     if cutlass.const_expr(problem.problem_type == _WGRAD and use_activation_buffer):
         k_whole = _activation_buffer_rows(problem.split_sizes, problem.groups)
+        # Planned FP4 columns pack the live token extent, while host operands
+        # describe allocation capacity. Their feature strides must use live K.
+        if cutlass.const_expr(a_dtype.width == 4):
+            a_s0 = k_whole
+        if cutlass.const_expr(b_dtype.width == 4):
+            b_s0 = k_whole
     tensormap_a_smem_ptr = tensormap_smem_ptr_base
     tensormap_b_smem_ptr = tensormap_smem_ptr_base + 16
     tensormap_sfa_smem_ptr = tensormap_smem_ptr_base + 32
@@ -1079,6 +1087,7 @@ def _prepare_blockscaled_problem_tensormaps(  # noqa: C901
         c_off_bytes = cutlass.Int64(0)
         sfa_off_bytes = cutlass.Int64(0)
         sfb_off_bytes = cutlass.Int64(0)
+        expert_prefix = cutlass.Int32(0)
 
         # Each lane sums every 32nd preceding group, then the butterfly adds
         # the lanes, so all 32 lanes of warp 0 must reach this point.
@@ -1095,7 +1104,11 @@ def _prepare_blockscaled_problem_tensormaps(  # noqa: C901
                     problem.problem_type,
                     SWAP_AB,
                 )
+                if cutlass.const_expr(nvfp4_metadata is not None):
+                    expert_prefix += prev_n if SWAP_AB else prev_m
                 if cutlass.const_expr(problem.problem_type == _WGRAD):
+                    if cutlass.const_expr(nvfp4_wgrad_factors_ptr is not None):
+                        expert_prefix += prev_k
                     a_logical_offset = cutlass.Int64(prev_k) * cutlass.Int64(a_s1)
                     b_logical_offset = cutlass.Int64(prev_k) * cutlass.Int64(b_s1)
                     if cutlass.const_expr(a_dtype.width == 4):
@@ -1176,6 +1189,12 @@ def _prepare_blockscaled_problem_tensormaps(  # noqa: C901
                     sfb_off_bytes += cutlass.Int64(sfb_per_group_bytes)
 
         for shift in cutlass.range_constexpr(5):
+            if cutlass.const_expr(
+                nvfp4_metadata is not None or nvfp4_wgrad_factors_ptr is not None
+            ):
+                expert_prefix += cute.arch.shuffle_sync_bfly(
+                    expert_prefix, offset=1 << shift
+                )
             a_off_bytes += cute.arch.shuffle_sync_bfly(a_off_bytes, offset=1 << shift)
             b_off_bytes += cute.arch.shuffle_sync_bfly(b_off_bytes, offset=1 << shift)
             c_off_bytes += cute.arch.shuffle_sync_bfly(c_off_bytes, offset=1 << shift)
@@ -1194,6 +1213,43 @@ def _prepare_blockscaled_problem_tensormaps(  # noqa: C901
             problem.problem_type,
             SWAP_AB,
         )
+        if cutlass.const_expr(nvfp4_metadata is not None):
+            if lane == 0:
+                ends, col_amax, row_amax = nvfp4_metadata
+                g = problem.prepare_g
+                ends[g] = expert_prefix + (n_size if SWAP_AB else m_size)
+                col_amax[g] = cutlass.Float32(0)
+                row_amax[g] = cutlass.Float32(0)
+        if cutlass.const_expr(nvfp4_wgrad_factors_ptr is not None):
+            if lane == 0:
+                product = cutlass.Float32(0)
+                if k_size > 0:
+                    # Each factor is stored at the expert's first row, after
+                    # the whole live column-scale matrix for that operand.
+                    sfa_bytes = cutlass.Int64(k_whole) * m_size // sf_vec_size
+                    sfb_bytes = cutlass.Int64(k_whole) * n_size // sf_vec_size
+                    a_factor = cute.make_ptr(
+                        cutlass.Float32,
+                        sfa_base_ptr + sfa_bytes,
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    )
+                    b_factor = cute.make_ptr(
+                        cutlass.Float32,
+                        sfb_base_ptr + sfb_bytes,
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    )
+                    a_scale = cute.arch.load(a_factor + expert_prefix, cutlass.Float32)
+                    b_scale = cute.arch.load(b_factor + expert_prefix, cutlass.Float32)
+                    product = a_scale * b_scale
+                factors = cute.make_ptr(
+                    cutlass.Float32,
+                    nvfp4_wgrad_factors_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+                cute.arch.store(factors + problem.prepare_g, product)
         a_desc_base = a_base_ptr + a_off_bytes
         sfa_desc_base = sfa_base_ptr + sfa_off_bytes
         if cutlass.const_expr(borrow_slots > 0):

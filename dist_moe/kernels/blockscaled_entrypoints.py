@@ -12,6 +12,7 @@ import cutlass.utils as utils
 from cutlass.cute.nvgpu import cpasync
 
 from . import sm103_blockscaled_helpers as sm103
+from ._dsl_compat import thread_exit
 from .grouped_gemm_kernel import (
     _BAR_EPILOG_SYNC,
     _BAR_FULL_CTA_SYNC,
@@ -67,8 +68,13 @@ def kernel(  # noqa: C901
     b_global_scale_inv_ptr: cutlass.Int64,
     use_a_global_scale_inv: cutlass.Constexpr[bool],
     use_b_global_scale_inv: cutlass.Constexpr[bool],
-    # ---- Constexpr flags --------------------------------------------
+    output_row_ptrs: cute.Tensor | None = None,
+    conditional_execution: cute.Tensor | None = None,
+    a_global_scale_inv_per_expert: cutlass.Constexpr[bool] = False,
 ):
+    if cutlass.const_expr(conditional_execution is not None):
+        if conditional_execution[0] == cutlass.Int32(0):
+            thread_exit()
     # ----- Warp / cluster identity (TLX prologue) -------------------
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
@@ -105,7 +111,11 @@ def kernel(  # noqa: C901
         storage.cross_seam_mbar.data_ptr() if self.OVERLAPPING_ACCUM else None
     )
     a_global_scale_inv_smem_ptr = (
-        storage.a_global_scale_inv.data_ptr() if use_a_global_scale_inv else None
+        storage.a_global_scale_inv.data_ptr()
+        if cutlass.const_expr(
+            use_a_global_scale_inv and not a_global_scale_inv_per_expert
+        )
+        else None
     )
     tile_id_smem_ptr = storage.tile_id_smem.data_ptr()
     tmem_holding_buf = storage.tmem_holding_buf
@@ -623,6 +633,9 @@ def kernel(  # noqa: C901
             b_global_scale_inv_ptr=b_global_scale_inv_ptr,
             use_a_global_scale_inv=use_a_global_scale_inv,
             use_b_global_scale_inv=use_b_global_scale_inv,
+            a_global_scale_inv_per_expert=a_global_scale_inv_per_expert,
+            postprocess_output=output_row_ptrs,
+            postprocess_store=(output_row_ptrs is not None),
         )
         if warp_idx == self.EPILOG_WARP_IDS[0]:
             cute.arch.relinquish_tmem_alloc_permit(is_two_cta=(self.NUM_CTAS == 2))

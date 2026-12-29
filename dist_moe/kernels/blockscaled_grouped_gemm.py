@@ -28,6 +28,7 @@ Glossary:
 """
 
 import threading
+from functools import partial
 
 import cutlass
 import cutlass.cute as cute
@@ -47,6 +48,7 @@ from ._kernel_name_prefix import scoped_kernel_name_prefixes
 from .activation_buffer import (
     GEMM_OPERAND_OFFSET_COUNT,
     validate_activation_buffer_launch,
+    validate_conditional_execution,
 )
 
 # Re-exported for the many existing importers of this module; the
@@ -420,6 +422,7 @@ def _validate_nvfp4_epilogue_scales(
     *,
     a_global_scale_inv: torch.Tensor | None,
     b_global_scale_inv: torch.Tensor | None,
+    a_global_scale_inv_per_expert: bool,
     format: BlockScaledFormatSpec,
     problem: _ParsedGemmProblem,
     problem_type: int,
@@ -429,12 +432,17 @@ def _validate_nvfp4_epilogue_scales(
         return
     if format != NVFP4:
         raise ValueError("A/B global epilogue scales are supported only for NVFP4")
-    if problem_type == _WGRAD:
+    if problem_type == _WGRAD and a_global_scale_inv is not None:
         raise NotImplementedError(
-            "per-row/per-group epilogue scaling is not valid for WGRAD"
+            "per-row epilogue scaling is not valid for WGRAD; "
+            "expert-constant products may be passed as b_global_scale_inv"
         )
     for name, scale, expected_size in (
-        ("a_global_scale_inv", a_global_scale_inv, problem.GM),
+        (
+            "a_global_scale_inv",
+            a_global_scale_inv,
+            problem.G if a_global_scale_inv_per_expert else problem.GM,
+        ),
         ("b_global_scale_inv", b_global_scale_inv, problem.G),
     ):
         if scale is None:
@@ -527,6 +535,33 @@ def _resolve_output_tensor(
     elif tuple(c.shape) != c_shape:
         raise ValueError(f"c.shape={tuple(c.shape)} does not match expected {c_shape}")
     return c, out_dtype
+
+
+def _resolve_combine_descriptor_tensor(
+    *,
+    c: torch.Tensor | None,
+    c_shape: tuple[int, ...],
+    out_dtype: torch.dtype | None,
+    device: torch.device,
+    problem_type: int,
+    config: dict,
+) -> tuple[torch.Tensor, torch.dtype]:
+    """Resolve the C layout used by an epilogue that stores through peer pointers."""
+    if c is None:
+        if len(c_shape) != 2:
+            raise ValueError(f"fused COMBINE expects a 2D C shape, got {c_shape}")
+        # CuTe needs a C tensor to partition the accumulator. Peer scatter
+        # writes through the row-pointer table, so one row tile backs the layout.
+        row_axis = "BLOCK_SIZE_N" if config.get("SWAP_AB", False) else "BLOCK_SIZE_M"
+        c_shape = (max(1, min(c_shape[0], config[row_axis])), c_shape[1])
+    return _resolve_output_tensor(
+        c=c,
+        c_shape=c_shape,
+        out_dtype=out_dtype,
+        device=device,
+        problem_type=problem_type,
+        output_accum=False,
+    )
 
 
 def _make_operand_compile_tensor(
@@ -748,7 +783,7 @@ def _make_pointer_stride_args(
     )
 
 
-def _blockscaled_grouped_gemm(  # noqa: C901
+def _prepare_blockscaled_grouped_gemm(  # noqa: C901
     *,
     a: torch.Tensor,
     b: torch.Tensor,
@@ -770,7 +805,28 @@ def _blockscaled_grouped_gemm(  # noqa: C901
     activation_offsets: torch.Tensor | None = None,
     a_global_scale_inv: torch.Tensor | None = None,
     b_global_scale_inv: torch.Tensor | None = None,
-) -> torch.Tensor:
+    output_row_ptrs: torch.Tensor | None = None,
+    conditional_execution: torch.Tensor | None = None,
+    a_global_scale_inv_per_expert: bool = False,
+    nvfp4_metadata: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    prepare_nvfp4_wgrad_factors: bool = False,
+    nvfp4_swiglu_bwd: tuple[torch.Tensor, torch.Tensor] | None = None,
+    nvfp4_swiglu_bwd_fast_math: bool = False,
+):
+    """Build grouped GEMM launches and return C, optional setup, and compute."""
+    if output_row_ptrs is not None:
+        if problem_type == _WGRAD or output_accum:
+            raise ValueError("peer scatter requires non-accumulating FPROP or DGRAD")
+        if output_row_ptrs.dtype != torch.int64 or output_row_ptrs.ndim != 1:
+            raise ValueError(
+                "output_row_ptrs must be a contiguous int64 row-pointer vector"
+            )
+        if not output_row_ptrs.is_contiguous() or output_row_ptrs.device != a.device:
+            raise ValueError(
+                "output_row_ptrs must be contiguous and on the operand device"
+            )
+        if output_row_ptrs.numel() < a.shape[0]:
+            raise ValueError("output_row_ptrs must cover row capacity")
     weight_format = _resolve_weight_format(format, weight_format)
     kernel_format = make_mixed_blockscaled_format(format, weight_format)
     use_activation_buffer = activation_buffer is not None
@@ -789,6 +845,9 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         use_device_tensormaps = True
     elif activation_offsets is not None:
         raise ValueError("activation_offsets requires activation_buffer")
+    if prepare_nvfp4_wgrad_factors:
+        assert use_activation_buffer and format == NVFP4 and problem_type == _WGRAD
+        assert b_global_scale_inv is not None
     _validate_blockscaled_launch_inputs(
         a=a,
         b=b,
@@ -811,18 +870,11 @@ def _blockscaled_grouped_gemm(  # noqa: C901
     _validate_nvfp4_epilogue_scales(
         a_global_scale_inv=a_global_scale_inv,
         b_global_scale_inv=b_global_scale_inv,
+        a_global_scale_inv_per_expert=a_global_scale_inv_per_expert,
         format=format,
         problem=problem,
         problem_type=problem_type,
         device=a.device,
-    )
-    c, out_dtype = _resolve_output_tensor(
-        c=c,
-        c_shape=problem.c_shape,
-        out_dtype=out_dtype,
-        device=a.device,
-        problem_type=problem_type,
-        output_accum=output_accum,
     )
     if split_sizes.dtype != torch.int32:
         split_sizes = split_sizes.to(torch.int32)
@@ -846,6 +898,24 @@ def _blockscaled_grouped_gemm(  # noqa: C901
             ),
         )
     cfg = config
+    if output_row_ptrs is not None:
+        c, out_dtype = _resolve_combine_descriptor_tensor(
+            c=c,
+            c_shape=problem.c_shape,
+            out_dtype=out_dtype,
+            device=a.device,
+            problem_type=problem_type,
+            config=cfg,
+        )
+    else:
+        c, out_dtype = _resolve_output_tensor(
+            c=c,
+            c_shape=problem.c_shape,
+            out_dtype=out_dtype,
+            device=a.device,
+            problem_type=problem_type,
+            output_accum=output_accum,
+        )
     if cfg.get("USE_SM103_ULTRA", False):
         capability = torch.cuda.get_device_capability(a.device)
         if capability != sm103.SM103_COMPUTE_CAPABILITY:
@@ -942,6 +1012,22 @@ def _blockscaled_grouped_gemm(  # noqa: C901
     b_global_scale_inv_ptr = (
         0 if b_global_scale_inv is None else b_global_scale_inv.data_ptr()
     )
+    scatter_cute = (
+        None
+        if output_row_ptrs is None
+        else from_dlpack(
+            output_row_ptrs,
+            assumed_align=8,
+            enable_tvm_ffi=_format_uses_fp4(kernel_format),
+        )
+    )
+    condition_cute = None
+    if conditional_execution is not None:
+        validate_conditional_execution(conditional_execution, device=a.device)
+        condition = conditional_execution.to(torch.int32).view(1)
+        condition_cute = from_dlpack(
+            condition, assumed_align=4, enable_tvm_ffi=_format_uses_fp4(kernel_format)
+        )
     stream = cutlass_torch.current_stream()
     compile_args = launch_tensors.compile_tensors + (
         pointer_stride_args,
@@ -963,6 +1049,9 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         use_a_global_scale_inv,
         use_b_global_scale_inv,
         stream,
+        scatter_cute,
+        condition_cute,
+        a_global_scale_inv_per_expert,
     )
     runtime_args = launch_tensors.runtime_tensors + (
         pointer_stride_args,
@@ -977,6 +1066,8 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         cutlass.Int64(a_global_scale_inv_ptr),
         cutlass.Int64(b_global_scale_inv_ptr),
         stream,
+        scatter_cute,
+        condition_cute,
     )
     a_placeholder, b_placeholder, c_placeholder = launch_tensors.placeholders
     cache_key = (
@@ -1000,6 +1091,10 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         use_activation_buffer,
         use_a_global_scale_inv,
         use_b_global_scale_inv,
+        None if output_row_ptrs is None else tuple(output_row_ptrs.shape),
+        conditional_execution is not None,
+        a_global_scale_inv_per_expert,
+        prepare_nvfp4_wgrad_factors,
     )
     _PROBLEM_NAMES = {
         _FPROP: "fprop",
@@ -1007,10 +1102,59 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         _WGRAD: "wgrad",
     }
     name_prefix = f"_cute_blockscaled_grouped_gemm_{_PROBLEM_NAMES[problem_type]}"
-    compiled = _compile_or_get(
-        cache_key, kernel, *compile_args, name_prefix=name_prefix
+    if nvfp4_metadata is None:
+        compiled = _compile_or_get(
+            cache_key,
+            kernel,
+            *compile_args,
+            prepare_nvfp4_wgrad_factors=prepare_nvfp4_wgrad_factors,
+            name_prefix=name_prefix,
+        )
+        return c, None, partial(compiled, *runtime_args)
+
+    assert use_device_tensormaps and format == NVFP4 and problem_type != _WGRAD
+    metadata = tuple(
+        from_dlpack(tensor, assumed_align=4, enable_tvm_ffi=True)
+        for tensor in nvfp4_metadata
     )
-    compiled(*runtime_args)
+    swiglu_bwd = None
+    swiglu_key = None
+    if nvfp4_swiglu_bwd is not None:
+        output, offsets = nvfp4_swiglu_bwd
+        swiglu_bwd = (
+            from_dlpack(output, assumed_align=16, enable_tvm_ffi=True),
+            cutlass.Int64(offsets.data_ptr()),
+        )
+        swiglu_key = (tuple(output.shape), nvfp4_swiglu_bwd_fast_math)
+    prepare = _compile_or_get(
+        (*cache_key, "prepare", swiglu_key),
+        kernel,
+        *compile_args,
+        True,
+        False,
+        metadata,
+        swiglu_bwd=swiglu_bwd,
+        swiglu_bwd_fast_math=nvfp4_swiglu_bwd_fast_math,
+        name_prefix=name_prefix,
+    )
+    gemm = _compile_or_get(
+        (*cache_key, "gemm"),
+        kernel,
+        *compile_args,
+        False,
+        True,
+        name_prefix=name_prefix,
+    )
+    prepare_args = (*runtime_args, metadata)
+    if swiglu_bwd is not None:
+        prepare_args += (swiglu_bwd,)
+    return c, partial(prepare, *prepare_args), partial(gemm, *runtime_args)
+
+
+def _blockscaled_grouped_gemm(**kwargs) -> torch.Tensor:
+    """Run grouped GEMM with its normal descriptor setup."""
+    c, _, gemm = _prepare_blockscaled_grouped_gemm(**kwargs)
+    gemm()
     return c
 
 

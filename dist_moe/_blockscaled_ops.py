@@ -246,6 +246,22 @@ def dist_blockscaled_grouped_gemm_fprop_dispatch(
     _reject_implicit_peer_sync(sync_peers)
     _reject_owned_dispatch_staging(copy_inputs)
     _require_cute_scale_layout(layout)
+    if format is BlockScaledFormat.NVFP4 and not blockscaled_dispatch:
+        from ._nvfp4_training import dispatch
+
+        return dispatch(
+            w,
+            w_scale,
+            num_tokens_per_local_expert_E,
+            gather_ptrs,
+            num_out_tokens,
+            activation_buffer,
+            activation_offsets,
+            weight_factors=w_global_scale_inv,
+            num_sms=num_sms,
+            condition=conditional_execution,
+            save_columns=return_wgrad_quant,
+        )
     mod = _resolve(backend)
     return mod.dist_blockscaled_grouped_gemm_fprop_dispatch(
         x=x,
@@ -284,6 +300,7 @@ def dist_blockscaled_grouped_gemm_dgrad_dispatch(
     num_out_tokens: int | None,
     symm_mem_buffer: SymmetricMemoryBuffer,
     *,
+    w_global_scale_inv: torch.Tensor | None = None,
     format: BlockScaledFormat = DEFAULT_FORMAT,
     layout: ScaleFactorLayout = DEFAULT_LAYOUT,
     out_dtype: torch.dtype = torch.bfloat16,
@@ -318,6 +335,7 @@ def dist_blockscaled_grouped_gemm_dgrad_dispatch(
         sync_peers: Unsupported launcher-local synchronization request.
         copy_inputs: Unsupported launcher-local staging request.
         dx_MK: Optional dense DGRAD destination with shape ``[M, K]``.
+        w_global_scale_inv: Optional expert-constant NVFP4 weight factors.
         config: Optional kernel tuning dictionary.
         backend: Kernel backend name.
         m_multiple_of: Per-expert row padding multiple.
@@ -332,6 +350,23 @@ def dist_blockscaled_grouped_gemm_dgrad_dispatch(
     _reject_implicit_peer_sync(sync_peers)
     _reject_owned_dispatch_staging(copy_inputs)
     _require_cute_scale_layout(layout)
+    if format is BlockScaledFormat.NVFP4:
+        from ._nvfp4_training import dispatch
+
+        return dispatch(
+            w,
+            w_scale_dgrad,
+            num_tokens_per_local_expert_E,
+            gather_ptrs,
+            num_out_tokens,
+            activation_buffer,
+            activation_offsets,
+            weight_factors=w_global_scale_inv,
+            num_sms=num_sms,
+            condition=conditional_execution,
+            dgrad=True,
+            save_columns=return_wgrad_quant,
+        )
     mod = _resolve(backend)
     return mod.dist_blockscaled_grouped_gemm_dgrad_dispatch(
         dy=dy,
@@ -453,6 +488,7 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
     scatter_ptrs: torch.Tensor,
     symm_mem_buffer: SymmetricMemoryBuffer,
     *,
+    nvfp4_training: bool = False,
     format: BlockScaledFormat = DEFAULT_FORMAT,
     layout: ScaleFactorLayout = DEFAULT_LAYOUT,
     out_dtype: torch.dtype = torch.bfloat16,
@@ -503,6 +539,7 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
         num_tokens_per_local_expert_E: Padded rows for each local expert.
         scatter_ptrs: Peer combine pointer table.
         symm_mem_buffer: Symmetric combine allocation.
+        nvfp4_training: Select the staged NVFP4 training producer.
         format: Block-scaled operand format.
         layout: Weight scale-factor layout.
         out_dtype: Dense output dtype.
@@ -539,6 +576,29 @@ def dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
     """
     _reject_implicit_peer_sync(sync_peers)
     _require_cute_scale_layout(layout)
+    if format is BlockScaledFormat.NVFP4 and nvfp4_training:
+        from ._nvfp4_training import combine
+
+        result = combine(
+            w,
+            w_scale,
+            w_global_scale_inv,
+            num_tokens_per_local_expert_E,
+            scatter_ptrs,
+            num_recv_tokens,
+            activation_buffer,
+            activation_offsets,
+            symm_mem_buffer,
+            num_output_tokens,
+            num_sms=num_sms,
+            condition=conditional_execution,
+            fast_math=swiglu_fast_math,
+            clamped=swiglu_clamped,
+            alpha=swiglu_alpha,
+            limit=swiglu_limit,
+            save_columns=return_wgrad_quant,
+        )
+        return (result, None) if return_wgrad_quant else result
     mod = _resolve(backend)
     return mod.dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
         h1=h1_M2F,
@@ -769,6 +829,7 @@ def dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine(
     scatter_ptrs: torch.Tensor,
     symm_mem_buffer: SymmetricMemoryBuffer,
     *,
+    w_global_scale_inv: torch.Tensor | None = None,
     format: BlockScaledFormat = DEFAULT_FORMAT,
     layout: ScaleFactorLayout = DEFAULT_LAYOUT,
     out_dtype: torch.dtype = torch.bfloat16,
@@ -804,6 +865,7 @@ def dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine(
         format: Block-scaled operand format.
         layout: Weight scale-factor layout.
         out_dtype: Dense DGRAD dtype.
+        w_global_scale_inv: Optional expert-constant NVFP4 weight factors.
         num_sms: Optional SM limit.
         sync_peers: Unsupported launcher-local synchronization request.
         dx_TD: Optional combined DGRAD destination with shape ``[T, D]``.
@@ -828,6 +890,29 @@ def dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine(
     """
     _reject_implicit_peer_sync(sync_peers)
     _require_cute_scale_layout(layout)
+    if format is BlockScaledFormat.NVFP4:
+        from ._nvfp4_training import combine
+
+        result = combine(
+            w,
+            w_scale_dgrad,
+            w_global_scale_inv,
+            num_tokens_per_local_expert_E,
+            scatter_ptrs,
+            num_recv_tokens,
+            activation_buffer,
+            activation_offsets,
+            symm_mem_buffer,
+            num_output_tokens,
+            backward=True,
+            num_sms=num_sms,
+            condition=conditional_execution,
+            fast_math=swiglu_fast_math,
+            clamped=swiglu_clamped,
+            alpha=swiglu_alpha,
+            limit=swiglu_limit,
+        )
+        return result, None
     mod = _resolve(backend)
     return mod.dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine(
         grad_h2=grad_h2_MF,
