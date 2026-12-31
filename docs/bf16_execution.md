@@ -261,6 +261,16 @@ evaluates `min(g, limit) * sigmoid(alpha * min(g, limit)) *
 context values used identically in forward, backward, and conditional forward
 recomputation.
 
+With `dist_moe.Config(activation="swiglu_limited")`, the kernel evaluates
+DeepSeek-V4's `silu(min(g, limit)) * clamp(u, -limit, limit)`: clamped SwiGLU
+with `alpha = 1` and without the `+ 1`. `swiglu_limit` is a static context
+value used identically in forward, backward, and conditional forward
+recomputation, and `swiglu_alpha` is ignored. As with clamped SwiGLU, the
+gradient passes at exactly `+/-limit` and is zero only strictly outside it.
+BF16 retains the standalone forward and backward activation kernels; native
+fused SwiGLU epilogues and interleaved W13 do not implement it, and
+block-scaled formats reject it.
+
 With `dist_moe.Config(activation="situ_glu")`, the kernel evaluates bounded
 SiTU-GLU as `(situ_glu_gate_beta * tanh(g / situ_glu_gate_beta) * sigmoid(g)) *
 (situ_glu_up_beta * tanh(u / situ_glu_up_beta))`. `situ_glu_gate_beta` and

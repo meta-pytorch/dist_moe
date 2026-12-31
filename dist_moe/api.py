@@ -384,12 +384,15 @@ class Config:
         block_scaled: Optional MXFP8/NVFP4 compute policy. ``None`` selects BF16.
         activation: Gated activation. ``"swiglu_clamped"`` selects
             ``min(gate, limit) * sigmoid(alpha * min(gate, limit)) *
-            (clamp(up, -limit, limit) + 1)``. ``"situ_glu"`` selects
+            (clamp(up, -limit, limit) + 1)``. ``"swiglu_limited"`` selects
+            DeepSeek-V4's ``silu(min(gate, limit)) * clamp(up, -limit, limit)``
+            for BF16 only; it runs the standalone Triton activation instead of
+            the fused GEMM epilogue. ``"situ_glu"`` selects
             ``situ_glu_gate_beta * tanh(gate / situ_glu_gate_beta) * sigmoid(gate) *
             situ_glu_up_beta * tanh(up / situ_glu_up_beta)`` for BF16
             or MXFP8 E4M3.
         swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
-        swiglu_limit: Gate and up-projection bound for clamped SwiGLU.
+        swiglu_limit: Gate and up-projection bound for clamped or limited SwiGLU.
         situ_glu_gate_beta: Gate tanh bound for SiTU-GLU. Both backends use precise tanhs;
             the default bound of four reuses the gate tanh to evaluate sigmoid
             in FP32, with normal rounding rather than bitwise sigmoid parity.
@@ -423,7 +426,9 @@ class Config:
     num_sms: int | None = None
     bf16_grouped_gemm_preset: Bf16GroupedGemmPreset | None = None
     block_scaled: BlockScaledConfig | None = None
-    activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu"
+    activation: Literal["swiglu", "swiglu_clamped", "swiglu_limited", "situ_glu"] = (
+        "swiglu"
+    )
     swiglu_alpha: float = SWIGLU_CLAMP_ALPHA_DEFAULT
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT
     wgrad_dtype: torch.dtype | None = None
@@ -541,10 +546,15 @@ class Config:
                 "wgrad_dtype must be None, torch.bfloat16, or torch.float32, got "
                 f"{self.wgrad_dtype}"
             )
-        if self.activation not in ("swiglu", "swiglu_clamped", "situ_glu"):
+        if self.activation not in (
+            "swiglu",
+            "swiglu_clamped",
+            "swiglu_limited",
+            "situ_glu",
+        ):
             raise ValueError(
-                "activation must be 'swiglu', 'swiglu_clamped', or 'situ_glu', got "
-                f"{self.activation!r}"
+                "activation must be 'swiglu', 'swiglu_clamped', 'swiglu_limited', "
+                f"or 'situ_glu', got {self.activation!r}"
             )
         if self.activation == "swiglu_clamped" and (
             not math.isfinite(self.swiglu_alpha)
@@ -555,6 +565,12 @@ class Config:
             raise ValueError(
                 "clamped SwiGLU requires finite positive swiglu_alpha and swiglu_limit"
             )
+        if self.activation == "swiglu_limited" and (
+            not math.isfinite(self.swiglu_limit) or self.swiglu_limit <= 0
+        ):
+            raise ValueError("limited SwiGLU requires a finite positive swiglu_limit")
+        if self.activation == "swiglu_limited" and self.block_scaled is not None:
+            raise ValueError("limited SwiGLU supports BF16 only")
         if self.activation == "situ_glu" and (
             not math.isfinite(self.situ_glu_gate_beta)
             or not math.isfinite(self.situ_glu_up_beta)
@@ -2276,6 +2292,7 @@ class _Bf16Autograd(torch.autograd.Function):
                     clamped=config.activation == "swiglu_clamped",
                     alpha=config.swiglu_alpha,
                     limit=config.swiglu_limit,
+                    limited=config.activation == "swiglu_limited",
                     situ_glu=config.activation == "situ_glu",
                     situ_glu_gate_beta=config.situ_glu_gate_beta,
                     situ_glu_up_beta=config.situ_glu_up_beta,
@@ -2560,6 +2577,7 @@ class _Bf16Autograd(torch.autograd.Function):
                 clamped=config.activation == "swiglu_clamped",
                 alpha=config.swiglu_alpha,
                 limit=config.swiglu_limit,
+                limited=config.activation == "swiglu_limited",
                 situ_glu=config.activation == "situ_glu",
                 situ_glu_gate_beta=config.situ_glu_gate_beta,
                 situ_glu_up_beta=config.situ_glu_up_beta,
@@ -2704,6 +2722,7 @@ class _Bf16Autograd(torch.autograd.Function):
                     clamped=config.activation == "swiglu_clamped",
                     alpha=config.swiglu_alpha,
                     limit=config.swiglu_limit,
+                    limited=config.activation == "swiglu_limited",
                     situ_glu=config.activation == "situ_glu",
                     situ_glu_gate_beta=config.situ_glu_gate_beta,
                     situ_glu_up_beta=config.situ_glu_up_beta,
@@ -4198,7 +4217,7 @@ def routed_experts(  # noqa: C901
             raise ValueError("an interleaved PreparedBf16Weight cannot be used as W2")
         interleaved_fc13 = w13_weight._interleaved_fc13
         if interleaved_fc13 and (
-            context.config.activation == "situ_glu"
+            context.config.activation in ("swiglu_limited", "situ_glu")
             or options.swiglu_clip_stats_out_3 is not None
         ):
             # TODO: interleaved W13 with SiTU-GLU raises here. The BF16 dispatch kernel
@@ -4520,13 +4539,14 @@ def prepare_bf16_block_major_weight(
 
 def should_fuse_bf16_swiglu(
     hidden_dim: int,
-    activation: Literal["swiglu", "swiglu_clamped", "situ_glu"],
+    activation: Literal["swiglu", "swiglu_clamped", "swiglu_limited", "situ_glu"],
 ) -> bool:
     """Whether BF16 inference should interleave W13 so the dispatch epilogue computes SwiGLU.
 
     Args:
         hidden_dim: Model hidden size D, which is W13's K.
         activation: ``Config.activation``. Only "swiglu" and "swiglu_clamped" can fuse.
+            "swiglu_limited" and "situ_glu" use the standalone activation.
 
     Example::
 
