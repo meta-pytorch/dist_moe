@@ -68,6 +68,7 @@ def _apply_swiglu_fwd(
     CLAMPED: tl.constexpr,
     ALPHA: tl.constexpr,
     LIMIT: tl.constexpr,
+    LIMITED: tl.constexpr,
     SITU_GLU: tl.constexpr,
     SITU_GLU_GATE_BETA: tl.constexpr,
     SITU_GLU_UP_BETA: tl.constexpr,
@@ -77,6 +78,10 @@ def _apply_swiglu_fwd(
         g = tl.minimum(x, LIMIT)
         u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
         return g * sigmoid(ALPHA * g, FAST_MATH=FAST_MATH) * (u + 1.0)
+    if LIMITED:
+        g = tl.minimum(x, LIMIT)
+        u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
+        return g * sigmoid(g, FAST_MATH=FAST_MATH) * u
     if SITU_GLU:
         return _situ_glu_fwd(
             x,
@@ -125,6 +130,7 @@ def _triton_swiglu_fwd(  # noqa: C901
     CLAMPED: tl.constexpr,
     ALPHA: tl.constexpr,
     LIMIT: tl.constexpr,
+    LIMITED: tl.constexpr,
     SITU_GLU: tl.constexpr,
     SITU_GLU_GATE_BETA: tl.constexpr,
     SITU_GLU_UP_BETA: tl.constexpr,
@@ -133,7 +139,8 @@ def _triton_swiglu_fwd(  # noqa: C901
     """Unified Triton kernel for SwiGLU forward pass with persistent kernel design.
 
     Computes z = x * sigmoid(x) * y element-wise, the GPT-OSS-style clamped
-    variant when CLAMPED, or bounded SiTU-GLU when SITU_GLU.
+    variant when CLAMPED, the DeepSeek-V4-style limited variant when LIMITED,
+    or bounded SiTU-GLU when SITU_GLU.
     Uses persistent kernel design where each CTA iterates over tiles of
     BLOCK_T rows by all D columns (D_TILES == 1) or by one BLOCK_D column
     block (D_TILES > 1).
@@ -241,6 +248,7 @@ def _triton_swiglu_fwd(  # noqa: C901
                 CLAMPED=CLAMPED,
                 ALPHA=ALPHA,
                 LIMIT=LIMIT,
+                LIMITED=LIMITED,
                 SITU_GLU=SITU_GLU,
                 SITU_GLU_GATE_BETA=SITU_GLU_GATE_BETA,
                 SITU_GLU_UP_BETA=SITU_GLU_UP_BETA,
@@ -326,6 +334,7 @@ def swiglu_fwd(
     clamped: bool = False,
     alpha: float = SWIGLU_CLAMP_ALPHA_DEFAULT,
     limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
+    limited: bool = False,
     situ_glu: bool = False,
     situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT,
     situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT,
@@ -371,7 +380,9 @@ def swiglu_fwd(
             meaningful when clip_stats_out is provided.
         clamped: Whether to use clamped SwiGLU.
         alpha: Sigmoid multiplier for clamped SwiGLU.
-        limit: Gate and up-projection bound for clamped SwiGLU.
+        limit: Gate and up-projection bound for clamped or limited SwiGLU.
+        limited: Whether to use limited SwiGLU (DeepSeek-V4's ``swiglu_limit``):
+            ``silu(min(x, limit)) * clamp(y, -limit, limit)``.
         situ_glu: Whether to use bounded SiTU-GLU.
         situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
         situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
@@ -385,6 +396,8 @@ def swiglu_fwd(
     situ_glu, situ_glu_gate_beta, situ_glu_up_beta = canonical_situ_glu(
         situ_glu, situ_glu_gate_beta, situ_glu_up_beta
     )
+    if limited and (clamped or situ_glu):
+        raise ValueError("limited SwiGLU excludes clamped SwiGLU and SiTU-GLU")
     # Handle chunked mode (y=None) - recursive call for regular mode only
     if y is None and activation_buffer is None:
         D_doubled = x.shape[-1]
@@ -404,6 +417,7 @@ def swiglu_fwd(
             clamped=clamped,
             alpha=alpha,
             limit=limit,
+            limited=limited,
             situ_glu=situ_glu,
             situ_glu_gate_beta=situ_glu_gate_beta,
             situ_glu_up_beta=situ_glu_up_beta,
@@ -498,6 +512,7 @@ def swiglu_fwd(
             CLAMPED=clamped,
             ALPHA=alpha,
             LIMIT=limit,
+            LIMITED=limited,
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
@@ -570,6 +585,7 @@ def swiglu_fwd(
             CLAMPED=clamped,
             ALPHA=alpha,
             LIMIT=limit,
+            LIMITED=limited,
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
@@ -615,6 +631,7 @@ def _triton_swiglu_bwd(
     CLAMPED: tl.constexpr,
     ALPHA: tl.constexpr,
     LIMIT: tl.constexpr,
+    LIMITED: tl.constexpr,
     SITU_GLU: tl.constexpr,
     SITU_GLU_GATE_BETA: tl.constexpr,
     SITU_GLU_UP_BETA: tl.constexpr,
@@ -731,6 +748,21 @@ def _triton_swiglu_bwd(
                 dy = dz * silu
                 dy = tl.where((y > LIMIT) | (y < -LIMIT), 0.0, dy)
                 tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
+            elif LIMITED:
+                # Same saturation contract as CLAMPED, with alpha = 1 and no +1.
+                g = tl.minimum(x, LIMIT)
+                u = tl.minimum(tl.maximum(y, -LIMIT), LIMIT)
+                s = sigmoid(g, FAST_MATH=FAST_MATH)
+                silu = g * s
+                d_silu = s + g * s * (1.0 - s)
+
+                dx = dz * u * d_silu
+                dx = tl.where(x > LIMIT, 0.0, dx)
+                tl.store(ptr_dx + t[:, None] * stride_dx_t + d[None, :], dx, mask=mask)
+
+                dy = dz * silu
+                dy = tl.where((y > LIMIT) | (y < -LIMIT), 0.0, dy)
+                tl.store(ptr_dy + t[:, None] * stride_dy_t + d[None, :], dy, mask=mask)
             elif SITU_GLU:
                 dx, gate, tanh_up = _situ_glu_bwd_gate(
                     x,
@@ -772,6 +804,7 @@ def swiglu_bwd(
     clamped: bool = False,
     alpha: float = SWIGLU_CLAMP_ALPHA_DEFAULT,
     limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
+    limited: bool = False,
     situ_glu: bool = False,
     situ_glu_gate_beta: float = SITU_GLU_GATE_BETA_DEFAULT,
     situ_glu_up_beta: float = SITU_GLU_UP_BETA_DEFAULT,
@@ -812,7 +845,9 @@ def swiglu_bwd(
             regardless of this flag. Public BF16 execution passes ``False``.
         clamped: Whether to use clamped SwiGLU.
         alpha: Sigmoid multiplier for clamped SwiGLU.
-        limit: Gate and up-projection bound for clamped SwiGLU.
+        limit: Gate and up-projection bound for clamped or limited SwiGLU.
+        limited: Whether to use limited SwiGLU (DeepSeek-V4's ``swiglu_limit``):
+            ``silu(min(x, limit)) * clamp(y, -limit, limit)``.
         situ_glu: Whether to use bounded SiTU-GLU.
         situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
         situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
@@ -825,6 +860,8 @@ def swiglu_bwd(
     situ_glu, situ_glu_gate_beta, situ_glu_up_beta = canonical_situ_glu(
         situ_glu, situ_glu_gate_beta, situ_glu_up_beta
     )
+    if limited and (clamped or situ_glu):
+        raise ValueError("limited SwiGLU excludes clamped SwiGLU and SiTU-GLU")
     # Common setup
     BLOCK_D = 2048
     cta_cap = num_sms_per_device() * 32
@@ -911,6 +948,7 @@ def swiglu_bwd(
             CLAMPED=clamped,
             ALPHA=alpha,
             LIMIT=limit,
+            LIMITED=limited,
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
@@ -1021,6 +1059,7 @@ def swiglu_bwd(
             CLAMPED=clamped,
             ALPHA=alpha,
             LIMIT=limit,
+            LIMITED=limited,
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,

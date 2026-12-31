@@ -693,6 +693,14 @@ config = dataclasses.replace(
 
 See the precision-specific execution guides for the exact formula.
 
+### Limited SwiGLU
+
+Set `activation="swiglu_limited"` with a positive `swiglu_limit` for the
+DeepSeek-V4 activation `silu(min(g, limit)) * clamp(u, -limit, limit)`. It is
+BF16 only and runs the standalone activation kernels instead of the fused GEMM
+epilogue; block-scaled configurations raise `ValueError`. See
+[BF16 execution](docs/bf16_execution.md) for the gradient contract.
+
 ### Block-major BF16 inference weights
 
 BF16 inference streams W13/W2 faster when each expert's `[N, K]` weight is

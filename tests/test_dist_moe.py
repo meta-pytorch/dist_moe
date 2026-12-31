@@ -210,6 +210,7 @@ def _reference_moe(
     clamped: bool = False,
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
+    limited: bool = False,
     situ_glu: bool = False,
     situ_glu_gate_beta: float = 4.0,
     situ_glu_up_beta: float = 25.0,
@@ -225,7 +226,8 @@ def _reference_moe(
         experts_output_postprocess: Optional route-wise output transform.
         clamped: Whether to apply the clamped SwiGLU formula.
         swiglu_alpha: Sigmoid multiplier for clamped SwiGLU.
-        swiglu_limit: Preactivation bound for clamped SwiGLU.
+        swiglu_limit: Preactivation bound for clamped or limited SwiGLU.
+        limited: Whether to apply the limited SwiGLU formula.
         situ_glu: Whether to apply the SiTU-GLU formula.
         situ_glu_gate_beta: Gate tanh bound for SiTU-GLU.
         situ_glu_up_beta: Up-projection tanh bound for SiTU-GLU.
@@ -258,6 +260,10 @@ def _reference_moe(
                 h2 = (
                     gate_f32 * torch.sigmoid(swiglu_alpha * gate_f32) * (up_f32 + 1.0)
                 ).to(x.dtype)
+            elif limited:
+                gate_f32 = torch.clamp(gate_f32, max=swiglu_limit)
+                up_f32 = torch.clamp(up_f32, min=-swiglu_limit, max=swiglu_limit)
+                h2 = (F.silu(gate_f32) * up_f32).to(x.dtype)
             elif situ_glu:
                 gate_f32 = (
                     situ_glu_gate_beta
@@ -1104,6 +1110,35 @@ class DistMoeConfigTest(unittest.TestCase):
                         activation="situ_glu",
                         **{field: value},
                     )
+
+    def test_limited_swiglu_requires_bf16_and_positive_limit(self) -> None:
+        """Limited SwiGLU rejects invalid bounds and every block-scaled format.
+
+        The Triton kernel is its only implementation, so block-scaled configs
+        must fail at construction instead of reaching the fused MXFP8 paths.
+        """
+        fields = dict(
+            max_num_local_input_tokens=4,
+            hidden_dim=128,
+            intermediate_dim=128,
+            top_k=2,
+            num_experts=4,
+            max_moe_layers_per_activation_slot=1,
+            activation="swiglu_limited",
+        )
+        for value in (0.0, float("nan"), float("inf")):
+            with (
+                self.subTest(swiglu_limit=value),
+                self.assertRaisesRegex(ValueError, "finite positive"),
+            ):
+                dist_moe.Config(**fields, swiglu_limit=value)
+        with self.assertRaisesRegex(ValueError, "BF16 only"):
+            dist_moe.Config(
+                **fields,
+                block_scaled=dist_moe.BlockScaledConfig(
+                    format=dist_moe.BlockScaledFormat.MXFP8_E4M3
+                ),
+            )
 
     def test_blockscaled_situ_glu_supports_only_mxfp8(self) -> None:
         """SiTU-GLU accepts MXFP8 and rejects the NVFP4 inference format."""
@@ -3318,7 +3353,9 @@ class DistMoeKernelTest(unittest.TestCase):
         max_moe_layers_per_activation_slot: int | tuple[int, ...] = 1,
         num_activation_slots: int = 1,
         activation_slot_capacity_factor: float | None = 1.0,
-        activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu",
+        activation: Literal[
+            "swiglu", "swiglu_clamped", "swiglu_limited", "situ_glu"
+        ] = "swiglu",
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
         situ_glu_gate_beta: float = 4.0,
@@ -6194,6 +6231,116 @@ class DistMoeKernelTest(unittest.TestCase):
                 atol=3e-2,
             )
 
+    def test_limited_swiglu_activation_math(self) -> None:
+        """Limited SwiGLU matches the FP32 formula on both sides of each bound.
+
+        Inputs include values exactly at +/-limit and beyond it. Like clamped
+        SwiGLU, the gradient passes at exactly +/-limit and is zero only
+        strictly outside, so the reference states that contract explicitly
+        (PyTorch's clamp gradient is zero at the bound itself). Equality is
+        tolerance-based: the kernel's sigmoid and PyTorch's rounding differ in
+        FP32.
+        """
+        limit = 2.5
+        x_TD = torch.linspace(-8.0, 8.0, 8192, device="cuda").reshape(32, 256)
+        y_TD = torch.linspace(8.0, -8.0, 8192, device="cuda").reshape(32, 256)
+        x_TD[0, :4] = torch.tensor([limit, -limit, limit, -limit])
+        y_TD[0, :4] = torch.tensor([limit, -limit, -limit, limit])
+        grad_TD = torch.randn_like(x_TD)
+        gate_TD = x_TD.clamp(max=limit)
+        up_TD = y_TD.clamp(-limit, limit)
+        sigmoid_TD = torch.sigmoid(gate_TD)
+        expected_TD = gate_TD * sigmoid_TD * up_TD
+        expected_dx_TD = torch.where(
+            x_TD > limit,
+            0.0,
+            grad_TD * up_TD * sigmoid_TD * (1 + gate_TD * (1 - sigmoid_TD)),
+        )
+        expected_dy_TD = torch.where(
+            y_TD.abs() > limit, 0.0, grad_TD * gate_TD * sigmoid_TD
+        )
+        actual_TD = swiglu_impl.swiglu_fwd(x_TD, y_TD, limited=True, limit=limit)
+        actual_dx_TD, actual_dy_TD = swiglu_impl.swiglu_bwd(
+            grad_TD, x_TD, y_TD, limited=True, limit=limit
+        )
+        for actual, expected in (
+            (actual_TD, expected_TD),
+            (actual_dx_TD, expected_dx_TD),
+            (actual_dy_TD, expected_dy_TD),
+        ):
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        with self.assertRaisesRegex(ValueError, "limited SwiGLU excludes"):
+            swiglu_impl.swiglu_fwd(x_TD, y_TD, limited=True, clamped=True)
+
+    def test_bf16_limited_swiglu_matches_reference(self) -> None:
+        """Limited BF16 training runs the standalone kernels and matches PyTorch.
+
+        Mocks prove that forward and backward bypass the fused GEMM epilogue,
+        which implements only plain and clamped SwiGLU; output and every
+        gradient match within the BF16 tolerances of the clamped test. The
+        limit matches that test: tighter bounds put BF16 GEMM rounding on the
+        clamp boundary, so saturation is covered by the activation-math test.
+        """
+        from dist_moe import _triton_ops as triton_ops_impl
+
+        swiglu_limit = 5.0
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            activation="swiglu_limited",
+            swiglu_limit=swiglu_limit,
+            intermediate_dim=512,
+            inference=False,
+        )
+        x_TD, ids_TK, scores_TK = case_a
+        inputs = (x_TD, scores_TK, w13_EFD, w2_EDF)
+        for tensor in inputs:
+            tensor.requires_grad_()
+        reference_inputs = tuple(
+            tensor.detach().clone().requires_grad_() for tensor in inputs
+        )
+        with (
+            mock.patch.object(
+                dist_grouped_gemm_impl,
+                "dist_grouped_gemm_fprop_dispatch",
+                wraps=dist_grouped_gemm_impl.dist_grouped_gemm_fprop_dispatch,
+            ) as dispatch,
+            mock.patch.object(
+                dist_grouped_gemm_impl,
+                "dist_grouped_gemm_dgrad_swiglu_bwd_combine",
+                wraps=dist_grouped_gemm_impl.dist_grouped_gemm_dgrad_swiglu_bwd_combine,
+            ) as fused_backward,
+            mock.patch.object(
+                triton_ops_impl, "swiglu_fwd", wraps=triton_ops_impl.swiglu_fwd
+            ) as standalone_forward,
+            mock.patch.object(
+                triton_ops_impl, "swiglu_bwd", wraps=triton_ops_impl.swiglu_bwd
+            ) as standalone_backward,
+        ):
+            actual_TD = dist_moe.routed_experts(
+                x_TD, ids_TK, scores_TK, w13_EFD, w2_EDF, context
+            )
+            self.assertIsNone(dispatch.call_args.kwargs["swiglu_h2"])
+            standalone_forward.assert_called_once()
+            self.assertTrue(standalone_forward.call_args.kwargs["limited"])
+            expected_TD = _reference_moe(
+                reference_inputs[0],
+                ids_TK,
+                reference_inputs[1],
+                reference_inputs[2],
+                reference_inputs[3],
+                limited=True,
+                swiglu_limit=swiglu_limit,
+            )
+            grad_TD = torch.randn_like(actual_TD)
+            actual_TD.backward(grad_TD)
+            expected_TD.backward(grad_TD)
+            fused_backward.assert_not_called()
+            standalone_backward.assert_called_once()
+            self.assertTrue(standalone_backward.call_args.kwargs["limited"])
+        torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
+        for actual, expected in zip(inputs, reference_inputs, strict=True):
+            torch.testing.assert_close(actual.grad, expected.grad, rtol=3e-2, atol=3e-2)
+        self._assert_planner_reset(context.activation_buffer)
+
     def test_situ_glu_default_and_custom_activation_math(self) -> None:
         """Default reuse and custom gate bounds match across saturation tails."""
         x_TD = torch.linspace(-80.0, 80.0, 8192, device="cuda").reshape(32, 256)
@@ -6627,15 +6774,20 @@ class DistMoeKernelTest(unittest.TestCase):
                 torch.testing.assert_close(fused_TD, row_major_TD, rtol=0, atol=0)
 
     def test_bf16_interleaved_w13_rejects_situ_glu_and_w2(self) -> None:
-        """Interleaved W13 runs SwiGLU only, and an interleaved weight cannot be W2."""
-        context, case_a, _, w13, w2 = self._create_case(activation="situ_glu")
-        with self.assertRaisesRegex(ValueError, "activation=situ_glu"):
-            dist_moe.routed_experts(
-                *case_a,
-                dist_moe.prepare_bf16_block_major_weight(w13, fuse_swiglu=True),
-                dist_moe.prepare_bf16_block_major_weight(w2),
-                context,
-            )
+        """Interleaved W13 runs SwiGLU only, and an interleaved weight cannot be W2.
+
+        SiTU-GLU and limited SwiGLU have no fused epilogue, so both raise.
+        """
+        for activation in ("situ_glu", "swiglu_limited"):
+            with self.subTest(activation=activation):
+                context, case_a, _, w13, w2 = self._create_case(activation=activation)
+                with self.assertRaisesRegex(ValueError, f"activation={activation}"):
+                    dist_moe.routed_experts(
+                        *case_a,
+                        dist_moe.prepare_bf16_block_major_weight(w13, fuse_swiglu=True),
+                        dist_moe.prepare_bf16_block_major_weight(w2),
+                        context,
+                    )
         swiglu_context, swiglu_case, _, w13, w2 = self._create_case(
             hidden_dim=256, intermediate_dim=256
         )
